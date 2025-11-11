@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Project Dashboard</title>
+	<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+	<header class="topbar">
+		<div class="topbar-left">
+			<div id="appLogo" class="app-logo"></div>
+			<div class="project-switcher">
+				<label for="projectSelect" class="visually-hidden">Project</label>
+				<select id="projectSelect" title="Project Name"></select>
+			</div>
+		</div>
+		<nav class="topbar-nav" id="mainNav">
+			<a href="#/overview" data-route data-role="both">Overview</a>
+			<a href="#/financials" data-route data-role="admin" style="display: none;">Financials</a>
+			<a href="#/estimate" data-route data-role="admin" style="display: none;">Estimate</a>
+			<a href="#/timeline" data-route data-role="both">Timeline</a>
+			<a href="#/status" data-route data-role="both">Status</a>
+			<a href="#/legal" data-route data-role="admin" style="display: none;">Legal</a>
+			<a href="#/sitemap" data-route data-role="admin" style="display: none;">Sitemap</a>
+			<a href="#/assets" data-route data-role="both">Assets</a>
+			<a href="#/tasks" data-route data-role="admin" style="display: none;">Tasks</a>
+			<a href="#/onboarding" data-route data-role="admin" style="display: none;">Onboarding</a>
+			<a href="#/settings" data-route data-role="admin" style="display: none;">Settings</a>
+		</nav>
+		<div class="topbar-right">
+			<button id="themeToggleBtn" class="icon-btn" title="Toggle theme" style="display: none;">
+				<span id="themeIcon"></span>
+			</button>
+			<div id="userInfo" style="display: none;">
+				<span id="userEmail" class="user-email"></span>
+				<span id="userRole" class="user-role"></span>
+				<button id="logoutBtn" class="btn" title="Logout">Logout</button>
+			</div>
+			<div id="authButtons" style="display: none;">
+				<button id="loginBtn" class="btn">Login</button>
+				<button id="signupBtn" class="btn primary">Sign Up</button>
+			</div>
+			<button id="exportBtn" class="btn" title="Export all projects" style="display: none;">Export</button>
+			<button id="importBtn" class="btn" title="Import projects from JSON" style="display: none;">Import</button>
+			<input type="file" id="importFileInput" accept=".json" style="display: none;">
+			<button id="addProjectBtn" class="btn primary" style="display: none;">Add New Project</button>
+		</div>
+	</header>
+
+	<main id="app" class="app-root">
+		<!-- Routed content renders here -->
+	</main>
+
+	<!-- Modal: New/Edit Project -->
+	<div id="projectModal" class="modal" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="projectModalTitle">
+		<div class="modal-backdrop" data-close-modal></div>
+		<div class="modal-content" role="document">
+			<header class="modal-header">
+				<h2 id="projectModalTitle">New Project</h2>
+				<button class="icon-btn" id="closeProjectModal" aria-label="Close">✕</button>
+			</header>
+			<div class="modal-body">
+				<form id="projectForm">
+					<div class="grid-2">
+						<label>
+							<span>Company name</span>
+							<input type="text" id="companyName" required placeholder="Acme Inc.">
+						</label>
+						<label>
+							<span>Project scope</span>
+							<input type="text" id="projectScope" required placeholder="New marketing site">
+						</label>
+					</div>
+					
+					<div class="scope-section">
+						<label>
+							<span>Scope Template (Optional)</span>
+							<select id="scopeTemplate" style="width: 100%;">
+								<option value="">-- Select a template or build custom --</option>
+								<option value="project-starter">Project Starter Template</option>
+								<option value="multi-language">Multi-Language Website</option>
+								<option value="ecommerce">E-commerce Website</option>
+								<option value="custom">Custom (Build from scratch)</option>
+							</select>
+							<small class="muted" style="display: block; margin-top: 4px;">Templates pre-fill scope items. You can edit them below.</small>
+						</label>
+					</div>
+					
+					<!-- Editable Scope Items -->
+					<div id="scopeItemsContainer" style="display: none;">
+						<div class="scope-items-section">
+							<div class="scope-items-header">
+								<h4>Pages</h4>
+								<button type="button" class="btn-icon-small" id="addScopePageBtn" title="Add Page">+</button>
+							</div>
+							<div class="scope-items-list" id="pagesList"></div>
+						</div>
+						
+						<div class="scope-items-section">
+							<div class="scope-items-header">
+								<h4>Functions</h4>
+								<button type="button" class="btn-icon-small" id="addScopeFunctionBtn" title="Add Function">+</button>
+							</div>
+							<div class="scope-items-list" id="functionsList"></div>
+						</div>
+						
+						<div class="scope-items-section">
+							<div class="scope-items-header">
+								<h4>Additional Services</h4>
+								<button type="button" class="btn-icon-small" id="addScopeServiceBtn" title="Add Service">+</button>
+							</div>
+							<div class="scope-items-list" id="servicesList"></div>
+						</div>
+					</div>
+					
+					<div class="grid-3">
+						<label>
+							<span>Hourly rate</span>
+							<input type="number" id="hourlyRate" min="0" step="1" required placeholder="700">
+						</label>
+						<label>
+							<span>Estimated hours</span>
+							<input type="number" id="estimatedHours" min="0" step="1" placeholder="120" readonly style="background: var(--elev);">
+							<small class="muted" style="display: block; margin-top: 4px;">Auto-calculated from estimate items</small>
+						</label>
+						<label>
+							<span>Start date</span>
+							<input type="date" id="startDate" required>
+						</label>
+					</div>
+					<div class="grid-3">
+						<label class="span-2">
+							<span>Project brief</span>
+							<textarea id="projectBrief" rows="3" placeholder="Brief description and goals..."></textarea>
+						</label>
+						<label>
+							<span>End date</span>
+							<input type="date" id="endDate" required>
+						</label>
+					</div>
+					
+					<div class="form-actions">
+						<button type="button" class="btn" id="cancelProjectBtn">Cancel</button>
+						<button type="submit" class="btn primary" id="saveProjectBtn">Generate</button>
+					</div>
+				</form>
+			</div>
+		</div>
+	</div>
+
+	<!-- Modal: Auth (Login/Signup) -->
+	<div id="authModal" class="modal" aria-hidden="true" role="dialog" aria-modal="true">
+		<div class="modal-backdrop" data-close-auth-modal></div>
+		<div class="modal-content" role="document">
+			<header class="modal-header">
+				<h2 id="authModalTitle">Login</h2>
+				<button class="icon-btn" id="closeAuthModal" aria-label="Close">✕</button>
+			</header>
+			<div class="modal-body">
+				<div id="authError" class="auth-error" style="display: none;"></div>
+				<form id="authForm">
+					<label>
+						<span>Email</span>
+						<input type="email" id="authEmail" required placeholder="your@email.com">
+					</label>
+					<label>
+						<span>Password</span>
+						<input type="password" id="authPassword" required placeholder="••••••••" minlength="6">
+					</label>
+					<div class="form-actions">
+						<button type="button" class="btn" id="cancelAuthBtn">Cancel</button>
+						<button type="submit" class="btn primary" id="submitAuthBtn">Login</button>
+					</div>
+					<div class="auth-switch">
+						<span id="authSwitchText">Don't have an account?</span>
+						<button type="button" class="btn-link" id="authSwitchBtn">Sign up</button>
+					</div>
+				</form>
+			</div>
+		</div>
+	</div>
+
+	<script type="module" src="main.js"></script>
+</body>
+</html>
+
+

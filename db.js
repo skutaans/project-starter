@@ -26,6 +26,10 @@ function transformProjectFromDB(row) {
     scopeSelections: row.scope_selections || {},
     scopeTemplate: row.scope_template,
     contractVariables: row.contract_variables || {},
+    onboardingToken: row.onboarding_token,
+    onboardingCompletedAt: row.onboarding_completed_at,
+    startedAt: row.started_at,
+    clientPortalEnabled: row.client_portal_enabled,
     tasks: (row.tasks || []).map(t => ({
       id: t.id,
       title: t.title,
@@ -56,7 +60,7 @@ function transformProjectFromDB(row) {
 
 // Transform app project to Supabase format
 function transformProjectToDB(project) {
-  return {
+  const data = {
     company_name: project.companyName,
     project_scope: project.projectScope,
     hourly_rate: project.hourlyRate,
@@ -79,6 +83,14 @@ function transformProjectToDB(project) {
     scope_template: project.scopeTemplate,
     contract_variables: project.contractVariables
   };
+  
+  // Add onboarding fields if they exist
+  if (project.onboardingToken !== undefined) data.onboarding_token = project.onboardingToken;
+  if (project.onboardingCompletedAt !== undefined) data.onboarding_completed_at = project.onboardingCompletedAt;
+  if (project.startedAt !== undefined) data.started_at = project.startedAt;
+  if (project.clientPortalEnabled !== undefined) data.client_portal_enabled = project.clientPortalEnabled;
+  
+  return data;
 }
 
 // Get all projects (filtered by role)
@@ -122,13 +134,25 @@ export async function getProject(projectId) {
   return transformProjectFromDB(data);
 }
 
-// Create project
-export async function createProject(project) {
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) throw new Error('Not authenticated');
+// Create project (with optional admin user for public submissions)
+export async function createProject(project, adminUserId = null) {
+  // For public submissions, adminUserId can be provided
+  // For authenticated users, get the current user
+  let userId = adminUserId;
+  
+  if (!userId) {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) throw new Error('Not authenticated');
+    userId = user.id;
+  }
   
   const projectData = transformProjectToDB(project);
-  projectData.created_by = user.id;
+  projectData.created_by = userId;
+  
+  // Set default status to 'draft' if not provided
+  if (!projectData.project_status) {
+    projectData.project_status = 'draft';
+  }
   
   const { data, error } = await supabase
     .from('projects')
@@ -139,6 +163,143 @@ export async function createProject(project) {
   if (error) {
     console.error('Error creating project:', error);
     throw error;
+  }
+  
+  return transformProjectFromDB(data);
+}
+
+// Create project from public onboarding (no auth required)
+export async function createProjectFromOnboarding(onboardingData) {
+  // Generate unique token
+  const token = generateOnboardingToken();
+  
+  // Try to get the first admin user to set as created_by
+  // If no admin exists, we'll need to handle this gracefully
+  let adminUserId = null;
+  try {
+    const { data: adminUsers } = await supabase
+      .from('user_profiles')
+      .select('id')
+      .eq('role', 'admin')
+      .limit(1);
+    
+    if (adminUsers && adminUsers.length > 0) {
+      adminUserId = adminUsers[0].id;
+    }
+  } catch (err) {
+    console.warn('Could not find admin user for project creation:', err);
+  }
+  
+  // Create project with minimal data
+  // Prioritize company_name from form, fallback to full_name, then default
+  // This ensures the project appears in the dropdown with the correct company name
+  const companyName = (onboardingData.company_name && onboardingData.company_name.trim()) 
+    || (onboardingData.full_name && onboardingData.full_name.trim()) 
+    || 'New Client';
+  
+  // Ensure we have a valid website_type, fallback to a descriptive default
+  const websiteType = (onboardingData.website_type && onboardingData.website_type.trim()) || 'Website Project';
+  
+  const projectData = {
+    company_name: companyName,
+    project_scope: websiteType,
+    project_status: 'draft',
+    client_email: onboardingData.contact_email,
+    onboarding_token: token,
+    onboarding_completed_at: new Date().toISOString(),
+    created_by: adminUserId // Use admin user if available, otherwise null (may need to be nullable in DB)
+  };
+  
+  console.log('Creating project with:', {
+    company_name: companyName,
+    project_scope: websiteType,
+    from_onboarding: {
+      company_name: onboardingData.company_name,
+      full_name: onboardingData.full_name,
+      website_type: onboardingData.website_type
+    }
+  });
+  
+  const { data, error } = await supabase
+    .from('projects')
+    .insert(projectData)
+    .select()
+    .single();
+  
+  if (error) {
+    console.error('Error creating project from onboarding:', error);
+    throw error;
+  }
+  
+  console.log('Project created successfully in database:', data.id);
+  
+  // Save onboarding data
+  console.log('Saving onboarding data for project:', data.id);
+  try {
+    await saveClientOnboarding(data.id, onboardingData);
+    console.log('Onboarding data saved successfully');
+    
+    // Update project's company_name and project_scope if they were provided in onboarding data
+    // This ensures the dropdown shows the correct company name and website type
+    const updateData = {};
+    if (onboardingData.company_name && onboardingData.company_name.trim()) {
+      updateData.company_name = onboardingData.company_name.trim();
+    }
+    if (onboardingData.website_type && onboardingData.website_type.trim()) {
+      updateData.project_scope = onboardingData.website_type.trim();
+    }
+    
+    if (Object.keys(updateData).length > 0) {
+      const { error: updateError } = await supabase
+        .from('projects')
+        .update(updateData)
+        .eq('id', data.id);
+      
+      if (updateError) {
+        console.warn('Could not update project:', updateError);
+      } else {
+        console.log('Updated project:', updateData);
+        // Re-fetch the project to get updated data
+        const { data: updatedProject } = await supabase
+          .from('projects')
+          .select('*')
+          .eq('id', data.id)
+          .single();
+        if (updatedProject) {
+          if (updateData.company_name) data.company_name = updatedProject.company_name;
+          if (updateData.project_scope) data.project_scope = updatedProject.project_scope;
+        }
+      }
+    }
+  } catch (onboardingError) {
+    console.error('Error saving onboarding data:', onboardingError);
+    // Don't throw - project is created, onboarding can be saved later
+  }
+  
+  return { project: transformProjectFromDB(data), token };
+}
+
+// Generate unique onboarding token
+function generateOnboardingToken() {
+  return 'fitcheck_' + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15) + '_' + Date.now().toString(36);
+}
+
+// Get project by onboarding token (public access)
+export async function getProjectByToken(token) {
+  const { data, error } = await supabase
+    .from('projects')
+    .select(`
+      *,
+      tasks(*),
+      assets(*),
+      sitemaps(*)
+    `)
+    .eq('onboarding_token', token)
+    .single();
+  
+  if (error) {
+    console.error('Error fetching project by token:', error);
+    return null;
   }
   
   return transformProjectFromDB(data);
@@ -294,38 +455,104 @@ export async function unassignProjectFromUser(projectId, userId) {
 
 // Client onboarding operations
 export async function saveClientOnboarding(projectId, onboardingData) {
-  const { data, error } = await supabase
+  // First, try to get existing record
+  const { data: existing } = await supabase
     .from('client_onboarding')
-    .upsert({
-      project_id: projectId,
-      ...onboardingData,
-      updated_at: new Date().toISOString()
-    }, {
-      onConflict: 'project_id'
-    })
-    .select()
+    .select('project_id')
+    .eq('project_id', projectId)
     .single();
+
+  const dataToSave = {
+    project_id: projectId,
+    ...onboardingData,
+    updated_at: new Date().toISOString()
+  };
+
+  let data, error;
+
+  if (existing) {
+    // Update existing record
+    const { data: updated, error: updateError } = await supabase
+      .from('client_onboarding')
+      .update(dataToSave)
+      .eq('project_id', projectId)
+      .select()
+      .single();
+    data = updated;
+    error = updateError;
+  } else {
+    // Insert new record
+    const { data: inserted, error: insertError } = await supabase
+      .from('client_onboarding')
+      .insert(dataToSave)
+      .select()
+      .single();
+    data = inserted;
+    error = insertError;
+  }
 
   if (error) {
     console.error('Error saving client onboarding:', error);
+    console.error('Error details:', error);
     throw error;
+  }
+
+  console.log('Onboarding data saved successfully:', data);
+
+  // Also update the project's company_name and project_scope if provided in onboarding data
+  // This ensures the dropdown always shows the correct company name and website type
+  const updateData = {};
+  if (onboardingData.company_name && onboardingData.company_name.trim()) {
+    updateData.company_name = onboardingData.company_name.trim();
+  }
+  if (onboardingData.website_type && onboardingData.website_type.trim()) {
+    updateData.project_scope = onboardingData.website_type.trim();
+  }
+  
+  if (Object.keys(updateData).length > 0) {
+    console.log('Updating project:', updateData);
+    try {
+      const { error: updateError, data: updateResult } = await supabase
+        .from('projects')
+        .update(updateData)
+        .eq('id', projectId)
+        .select();
+      
+      if (updateError) {
+        console.warn('Could not update project:', updateError);
+      } else {
+        console.log('Successfully updated project:', updateResult);
+      }
+    } catch (err) {
+      console.warn('Error updating project:', err);
+      // Don't throw - onboarding data is saved, project update is secondary
+    }
+  } else {
+    console.log('No company_name or website_type in onboarding data to update project with');
   }
 
   return data;
 }
 
 export async function getClientOnboarding(projectId) {
+  console.log('getClientOnboarding called for projectId:', projectId);
   const { data, error } = await supabase
     .from('client_onboarding')
     .select('*')
     .eq('project_id', projectId)
     .single();
 
-  if (error && error.code !== 'PGRST116') { // PGRST116 = no rows returned
+  if (error) {
+    if (error.code === 'PGRST116') {
+      // No rows returned - this is normal for new projects
+      console.log('No onboarding data found for project:', projectId);
+      return null;
+    }
     console.error('Error fetching client onboarding:', error);
     throw error;
   }
 
+  console.log('getClientOnboarding returning data:', data);
   return data;
 }
 

@@ -1,0 +1,32 @@
+Please make these improvements that you suggested:
+Priority recommendations
+High priority:
+Split main.js into modules
+Replace alert() with a notification system
+Add environment variable validation
+Improve error handling consistency
+
+Medium priority:
+Add input validation
+Optimize DOM operations
+Add debouncing to inputs
+Improve security (CORS, file validation)
+
+______
+Please analyze the current workflow. 
+
+My initial idea for the project flow and functionality was like this:
+1) The customer receives the link to the onboarding form (Let's call it the FitCheck form). He opens the link and sees only the form view, a few sections,the process/next steps, and an Intro video. It is the same form I can see as admin, however, in the admin view I get to edit the form (we will implement this functionality later)
+2) The customer fills out the onboarding form to get started. 
+3) This creates the company ID, and basically creates the project that I can then access from the Admin dashboard.
+4) I, the admin, then open the project (which shows as Not started) and on the page "Details" (needs to be created) see all of the company inputs, and can Confirm or Edit them.
+5) I then fill the Additional Projects Details (form fields, only visible to the admin) , such as the financial data, project deadline, project insight details, subcontractors, project template ,and other asset files, etc.
+6) Once all of the data is confirmed, I then can press the button "Start the project". 
+7) The data from the fields is what is then used in other pages, such as the Estimate formation, as variables in the Contract page, etc. 
+8) Once the pages are ready, and all the data is prepared, I then can export the contract, project estimate, and so on.
+9) While the project is in progress, I can check off tasks, make changes, save new assets, see the project overview, etc. All in one place. 
+9) Once the project is started, the client also gets his own personal Portal, where he can view the progress (in a very simplified and clear way), get notifications to his email, etc.
+
+
+
+

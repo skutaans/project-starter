@@ -121,10 +121,12 @@ ALTER TABLE public.client_access_tokens ENABLE ROW LEVEL SECURITY;
 
 -- RLS Policies for new tables
 -- Client onboarding
+DROP POLICY IF EXISTS "Admins can manage all onboarding" ON public.client_onboarding;
 CREATE POLICY "Admins can manage all onboarding"
   ON public.client_onboarding FOR ALL
   USING (public.is_admin());
 
+DROP POLICY IF EXISTS "Users can view onboarding for assigned or created projects" ON public.client_onboarding;
 CREATE POLICY "Users can view onboarding for assigned or created projects"
   ON public.client_onboarding FOR SELECT
   USING (
@@ -140,10 +142,12 @@ CREATE POLICY "Users can view onboarding for assigned or created projects"
   );
 
 -- Milestones
+DROP POLICY IF EXISTS "Admins can manage all milestones" ON public.project_milestones;
 CREATE POLICY "Admins can manage all milestones"
   ON public.project_milestones FOR ALL
   USING (public.is_admin());
 
+DROP POLICY IF EXISTS "Users can view milestones for assigned or created projects" ON public.project_milestones;
 CREATE POLICY "Users can view milestones for assigned or created projects"
   ON public.project_milestones FOR SELECT
   USING (
@@ -159,10 +163,12 @@ CREATE POLICY "Users can view milestones for assigned or created projects"
   );
 
 -- Phases
+DROP POLICY IF EXISTS "Admins can manage all phases" ON public.project_phases;
 CREATE POLICY "Admins can manage all phases"
   ON public.project_phases FOR ALL
   USING (public.is_admin());
 
+DROP POLICY IF EXISTS "Users can view phases for assigned or created projects" ON public.project_phases;
 CREATE POLICY "Users can view phases for assigned or created projects"
   ON public.project_phases FOR SELECT
   USING (
@@ -178,15 +184,18 @@ CREATE POLICY "Users can view phases for assigned or created projects"
   );
 
 -- Expenses (Admin only)
+DROP POLICY IF EXISTS "Admins can manage all expenses" ON public.expenses;
 CREATE POLICY "Admins can manage all expenses"
   ON public.expenses FOR ALL
   USING (public.is_admin());
 
 -- Time entries
+DROP POLICY IF EXISTS "Admins can manage all time entries" ON public.time_entries;
 CREATE POLICY "Admins can manage all time entries"
   ON public.time_entries FOR ALL
   USING (public.is_admin());
 
+DROP POLICY IF EXISTS "Users can view time entries for assigned or created projects" ON public.time_entries;
 CREATE POLICY "Users can view time entries for assigned or created projects"
   ON public.time_entries FOR SELECT
   USING (
@@ -202,27 +211,33 @@ CREATE POLICY "Users can view time entries for assigned or created projects"
   );
 
 -- Client access tokens (Admin only)
+DROP POLICY IF EXISTS "Admins can manage all client tokens" ON public.client_access_tokens;
 CREATE POLICY "Admins can manage all client tokens"
   ON public.client_access_tokens FOR ALL
   USING (public.is_admin());
 
 -- Add triggers for updated_at
+DROP TRIGGER IF EXISTS update_client_onboarding_updated_at ON public.client_onboarding;
 CREATE TRIGGER update_client_onboarding_updated_at
   BEFORE UPDATE ON public.client_onboarding
   FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
+DROP TRIGGER IF EXISTS update_milestones_updated_at ON public.project_milestones;
 CREATE TRIGGER update_milestones_updated_at
   BEFORE UPDATE ON public.project_milestones
   FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
+DROP TRIGGER IF EXISTS update_phases_updated_at ON public.project_phases;
 CREATE TRIGGER update_phases_updated_at
   BEFORE UPDATE ON public.project_phases
   FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
+DROP TRIGGER IF EXISTS update_expenses_updated_at ON public.expenses;
 CREATE TRIGGER update_expenses_updated_at
   BEFORE UPDATE ON public.expenses
   FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
+DROP TRIGGER IF EXISTS update_time_entries_updated_at ON public.time_entries;
 CREATE TRIGGER update_time_entries_updated_at
   BEFORE UPDATE ON public.time_entries
   FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();

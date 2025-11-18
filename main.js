@@ -1,7 +1,7 @@
 // Imports
 import { supabase } from './supabase.js';
 import { initAuth, signIn, signUp, signOut, onAuthStateChange, isAdmin, getCurrentUserRole, getCachedUser } from './auth.js';
-import { getProjects, getProject, createProject, updateProject, deleteProject, saveTasks, saveAssets, saveSitemap, getClientOnboarding, getEstimateLineItems, saveEstimateLineItems } from './db.js';
+import { getProjects, getProject, createProject, createProjectFromOnboarding, getProjectByToken, updateProject, deleteProject, saveTasks, saveAssets, saveSitemap, getClientOnboarding, saveClientOnboarding, getEstimateLineItems, saveEstimateLineItems } from './db.js';
 import { SCOPE_TEMPLATES, ESTIMATE_CATEGORIES, calculateTemplateTotal } from './scope-templates.js';
 import { initTheme, getTheme, saveTheme, toggleTheme, getDefaultTheme, applyTheme } from './theme.js';
 import { Icons, renderIcon } from './icons.js';
@@ -295,9 +295,17 @@ async function renderProjectOptions() {
 		projects.forEach(p => {
 			const opt = document.createElement("option");
 			opt.value = p.id;
-			opt.textContent = p.companyName + " — " + p.projectScope;
+			const status = p.projectStatus || 'draft';
+			const statusBadge = status === 'draft' ? ' [Draft]' : status === 'active' ? ' [Active]' : status === 'completed' ? ' [Completed]' : status === 'on_hold' ? ' [On Hold]' : '';
+			const companyName = p.companyName || 'Unnamed Project';
+			const projectScope = p.projectScope || 'No scope';
+			// Format: "Company Name - Website Type [Status]"
+			// Use website type (projectScope) as the second part
+			const displayName = companyName + " - " + projectScope + statusBadge;
+			opt.textContent = displayName;
 			if (p.id === currentId) opt.selected = true;
 			projectSelect.appendChild(opt);
+			console.log('Added project to dropdown:', { id: p.id, companyName: companyName, projectScope: projectScope });
 		});
 
 		if (currentId && !projects.find(p => p.id === currentId)) {
@@ -2292,6 +2300,29 @@ async function renderOverview(project) {
 
 // Client Onboarding page (Admin only)
 async function renderOnboarding(project) {
+	// Handle case when no project is selected
+	if (!project) {
+		appRoot.innerHTML = `
+			<section class="panel section">
+				<div class="section-header">
+					<h3 style="margin:0;">Client Onboarding</h3>
+				</div>
+				<div class="empty-state">
+					<div class="empty-kicker">No project selected</div>
+					<div class="empty-title">Please select a project to view or fill out the onboarding form</div>
+					<div class="empty-actions">
+						<button class="btn primary" id="createProjectForOnboarding">Create New Project</button>
+					</div>
+				</div>
+			</section>
+		`;
+		
+		document.getElementById('createProjectForOnboarding')?.addEventListener('click', () => {
+			openModal(false, null);
+		});
+		return;
+	}
+	
 	const onboarding = await getClientOnboarding(project.id);
 	
 	appRoot.innerHTML = `
@@ -2299,86 +2330,2767 @@ async function renderOnboarding(project) {
 			<div class="section-header">
 				<h3 style="margin:0;">Client Onboarding</h3>
 				<div class="section-actions">
-					<a href="${onboarding ? '#' : '#'}" class="btn" style="display: none;">Edit</a>
+					${onboarding ? `
+						<button class="btn" id="editOnboardingBtn">Edit Form</button>
+					` : ''}
 				</div>
 			</div>
-			${onboarding ? `
-				<div class="onboarding-details">
-					<div class="detail-grid">
-						<div class="detail-item">
-							<label>Company Name</label>
-							<div class="detail-value">${escapeHtml(onboarding.company_name || 'N/A')}</div>
-						</div>
-						<div class="detail-item">
-							<label>Contact Name</label>
-							<div class="detail-value">${escapeHtml(onboarding.contact_name || 'N/A')}</div>
-						</div>
-						<div class="detail-item">
-							<label>Contact Email</label>
-							<div class="detail-value">${escapeHtml(onboarding.contact_email || 'N/A')}</div>
-						</div>
-						<div class="detail-item">
-							<label>Preferred Communication</label>
-							<div class="detail-value">${escapeHtml(onboarding.preferred_communication || 'N/A')}</div>
-						</div>
-						<div class="detail-item span-2">
-							<label>Brand Guidelines URL</label>
-							<div class="detail-value">
-								${onboarding.brand_guidelines_url ? `<a href="${escapeAttr(onboarding.brand_guidelines_url)}" target="_blank">${escapeHtml(onboarding.brand_guidelines_url)}</a>` : 'N/A'}
+			<div id="onboardingContent"></div>
+		</section>
+	`;
+	
+	const contentDiv = document.getElementById('onboardingContent');
+	let isEditing = !onboarding; // Start in edit mode if no data exists
+	
+	// Event listener management
+	let formEventListeners = [];
+	
+	function cleanupEventListeners() {
+		formEventListeners.forEach(({ element, event, handler }) => {
+			if (element && element.removeEventListener) {
+				element.removeEventListener(event, handler);
+			}
+		});
+		formEventListeners = [];
+	}
+	
+	function addEventListenerWithCleanup(element, event, handler) {
+		if (element && element.addEventListener) {
+			element.addEventListener(event, handler);
+			formEventListeners.push({ element, event, handler });
+		}
+	}
+	
+	// Initialize form state
+	let formState = {
+		currentStep: 1,
+		totalSteps: 7,
+		data: {
+			// Step 1
+			fullName: onboarding?.full_name || onboarding?.contact_name || '',
+			email: onboarding?.contact_email || '',
+			companyName: onboarding?.company_name || '',
+			role: onboarding?.role || '',
+			currentWebsiteUrl: onboarding?.current_website_url || '',
+			
+			// Step 2
+			servicesInterested: onboarding?.services_interested || [],
+			websiteType: onboarding?.website_type || '',
+			needsBranding: onboarding?.needs_branding || false,
+			needsMigration: onboarding?.needs_migration || false,
+			migrationFromPlatform: onboarding?.migration_from_platform || '',
+			otherServices: onboarding?.other_services || '',
+			
+			// Step 3
+			businessDescription: onboarding?.business_description || '',
+			mainGoals: onboarding?.main_goals || '',
+			whatMakesStandOut: onboarding?.what_makes_stand_out || '',
+			targetCustomer: onboarding?.target_customer || '',
+			
+			// Step 4
+			expectedBudget: onboarding?.expected_budget || '',
+			needsHelpWith: onboarding?.needs_help_with || [],
+			idealLaunchDate: onboarding?.ideal_launch_date || '',
+			preferredCommunication: onboarding?.preferred_communication || '',
+			
+			// Step 5
+			styleWords: onboarding?.style_words || '',
+			hasBrandAssets: onboarding?.has_brand_assets || '',
+			brandAssetsLink: onboarding?.brand_assets_link || '',
+			hasWebsiteCopy: onboarding?.has_website_copy || '',
+			websiteCopyLink: onboarding?.website_copy_link || '',
+			inspirationWebsites: onboarding?.inspiration_websites && onboarding.inspiration_websites.length > 0 ? onboarding.inspiration_websites : [''],
+			pinterestMoodboardUrl: onboarding?.pinterest_moodboard_url || '',
+			
+			// Step 6
+			neededPages: onboarding?.needed_pages || [],
+			hasSitemap: onboarding?.has_sitemap || false,
+			sitemapUrl: onboarding?.sitemap_url || '',
+			blogCategories: onboarding?.blog_categories || '',
+			needsMultiLanguage: onboarding?.needs_multi_language || false,
+			propertyCategories: onboarding?.property_categories || '',
+			otherPages: onboarding?.other_pages || '',
+			
+			// Step 7
+			preferredLanguages: onboarding?.preferred_languages || [],
+			additionalNotes: onboarding?.additional_notes || ''
+		}
+	};
+	
+	function renderForm() {
+		const step = formState.currentStep;
+		const d = formState.data;
+		
+		let stepContent = '';
+		
+		// Step 1: Basic Info
+		if (step === 1) {
+			stepContent = `
+				<div class="form-step" data-step="1">
+					<h4>Basic Info</h4>
+					<p class="form-step-description">Identify who is filling the form + contact details</p>
+					<div class="form-fields">
+						<label>
+							<span>Full name <span class="required">*</span></span>
+							<input type="text" name="fullName" value="${escapeAttr(d.fullName)}" required>
+						</label>
+						<label>
+							<span>Email <span class="required">*</span></span>
+							<input type="email" name="email" value="${escapeAttr(d.email)}" required>
+						</label>
+						<label>
+							<span>Company name</span>
+							<input type="text" name="companyName" value="${escapeAttr(d.companyName)}">
+						</label>
+						<label>
+							<span>Role</span>
+							<select name="role">
+								<option value="">-- Select --</option>
+								<option value="CEO" ${d.role === 'CEO' ? 'selected' : ''}>CEO</option>
+								<option value="Founder" ${d.role === 'Founder' ? 'selected' : ''}>Founder</option>
+								<option value="Marketing Lead" ${d.role === 'Marketing Lead' ? 'selected' : ''}>Marketing Lead</option>
+								<option value="Designer" ${d.role === 'Designer' ? 'selected' : ''}>Designer</option>
+								<option value="Other" ${d.role === 'Other' ? 'selected' : ''}>Other</option>
+							</select>
+						</label>
+						<label>
+							<span>Current website URL (optional)</span>
+							<input type="url" name="currentWebsiteUrl" value="${escapeAttr(d.currentWebsiteUrl)}" placeholder="https://example.com">
+						</label>
+					</div>
+				</div>
+			`;
+		}
+		
+		// Step 2: Project Type & Services
+		else if (step === 2) {
+			const services = ['Branding / Rebranding', 'Website design', 'Website development', 'Full website design + development', 'Other'];
+			const websiteTypes = ['Service website', 'E-commerce', 'SaaS/Product site', 'Portfolio', 'Blog/Content site', 'Real estate listing platform', 'Other'];
+			const hasBranding = d.servicesInterested.includes('Branding / Rebranding');
+			const hasOther = d.servicesInterested.includes('Other');
+			const hasMigration = d.needsMigration;
+			
+			stepContent = `
+				<div class="form-step" data-step="2">
+					<h4>Project Type & Services Needed</h4>
+					<p class="form-step-description">Understand what they want and at what level</p>
+					<div class="form-fields">
+						<label>
+							<span>What services are you interested in? <span class="required">*</span></span>
+							<div class="checkbox-group">
+								${services.map(s => `
+									<label class="checkbox-label">
+										<input type="checkbox" name="servicesInterested" value="${escapeAttr(s)}" ${d.servicesInterested.includes(s) ? 'checked' : ''}>
+										<span>${escapeHtml(s)}</span>
+									</label>
+								`).join('')}
 							</div>
-						</div>
-						<div class="detail-item span-2">
-							<label>Key Stakeholders</label>
-							<div class="detail-value">${escapeHtml(onboarding.key_stakeholders || 'N/A')}</div>
-						</div>
-						<div class="detail-item">
-							<label>Content Readiness</label>
-							<div class="detail-value">${escapeHtml(onboarding.content_readiness_status || 'N/A')}</div>
-						</div>
-						<div class="detail-item">
-							<label>Domain Access</label>
-							<div class="detail-value">${escapeHtml(onboarding.domain_access_details || 'N/A')}</div>
-						</div>
-						<div class="detail-item">
-							<label>Hosting Access</label>
-							<div class="detail-value">${escapeHtml(onboarding.hosting_access_details || 'N/A')}</div>
-						</div>
-						<div class="detail-item span-2">
-							<label>Existing Website</label>
-							<div class="detail-value">
-								${onboarding.existing_website_url ? `<a href="${escapeAttr(onboarding.existing_website_url)}" target="_blank">${escapeHtml(onboarding.existing_website_url)}</a>` : 'N/A'}
+							<input type="text" name="otherServices" value="${escapeAttr(d.otherServices)}" placeholder="Please specify" style="margin-top: 8px; display: ${hasOther ? 'block' : 'none'};">
+						</label>
+						<label>
+							<span>What type of website are you building? <span class="required">*</span></span>
+							<select name="websiteType" required>
+								<option value="">-- Select --</option>
+								${websiteTypes.map(t => `<option value="${escapeAttr(t)}" ${d.websiteType === t ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('')}
+							</select>
+						</label>
+						${hasBranding ? `
+							<label>
+								<span>Do you need branding?</span>
+								<div class="radio-group">
+									<label class="radio-label"><input type="radio" name="needsBranding" value="true" ${d.needsBranding ? 'checked' : ''}><span>Yes</span></label>
+									<label class="radio-label"><input type="radio" name="needsBranding" value="false" ${!d.needsBranding ? 'checked' : ''}><span>No</span></label>
+								</div>
+							</label>
+						` : ''}
+						${hasMigration ? `
+							<label>
+								<span>From which platform?</span>
+								<input type="text" name="migrationFromPlatform" value="${escapeAttr(d.migrationFromPlatform)}" placeholder="e.g., WordPress, Shopify, Wix">
+							</label>
+						` : ''}
+					</div>
+				</div>
+			`;
+		}
+		
+		// Step 3: Business Details
+		else if (step === 3) {
+			stepContent = `
+				<div class="form-step" data-step="3">
+					<h4>Business Details & Strategy Context</h4>
+					<p class="form-step-description">Understand the business so design/content can be aligned</p>
+					<div class="form-fields">
+						<label>
+							<span>What does your business do? <span class="required">*</span></span>
+							<textarea name="businessDescription" rows="4" required>${escapeHtml(d.businessDescription)}</textarea>
+						</label>
+						<label>
+							<span>What are your main goals for this website? <span class="required">*</span></span>
+							<textarea name="mainGoals" rows="4" required>${escapeHtml(d.mainGoals)}</textarea>
+						</label>
+						<label>
+							<span>What makes you stand out? How should people perceive you? <span class="required">*</span></span>
+							<textarea name="whatMakesStandOut" rows="4" required>${escapeHtml(d.whatMakesStandOut)}</textarea>
+						</label>
+						<label>
+							<span>Who is your target customer? <span class="required">*</span></span>
+							<textarea name="targetCustomer" rows="4" required>${escapeHtml(d.targetCustomer)}</textarea>
+						</label>
+					</div>
+				</div>
+			`;
+		}
+		
+		// Step 4: Budget, Timeline & Readiness
+		else if (step === 4) {
+			const budgetOptions = [
+				{ value: 'A', label: 'Under €3,000' },
+				{ value: 'B', label: '€3,000 - €6,000' },
+				{ value: 'C', label: '€6,000 - €12,000' },
+				{ value: 'D', label: '€12,000 - €25,000' },
+				{ value: 'E', label: '€25,000+' }
+			];
+			const helpOptions = ['Domain & Hosting', 'Copywriting', 'Branding/Visual Identity', 'Images/Media', 'Email Marketing setup', 'Booking or Calendars', 'Payment integrations', 'CRM (HubSpot)', 'Quiz/forms'];
+			const lowBudget = ['A', 'B'].includes(d.expectedBudget);
+			const isServiceWebsite = d.websiteType === 'Service website';
+			
+			stepContent = `
+				<div class="form-step" data-step="4">
+					<h4>Budget, Timeline & Readiness</h4>
+					<p class="form-step-description">Qualify if they are a fit and how ready they are</p>
+					<div class="form-fields">
+						<label>
+							<span>Expected budget <span class="required">*</span></span>
+							<div class="radio-group">
+								${budgetOptions.map(opt => `
+									<label class="radio-label">
+										<input type="radio" name="expectedBudget" value="${opt.value}" ${d.expectedBudget === opt.value ? 'checked' : ''} required>
+										<span>${escapeHtml(opt.label)}</span>
+									</label>
+								`).join('')}
 							</div>
-						</div>
-						<div class="detail-item span-2">
-							<label>Goals & Success Metrics</label>
-							<div class="detail-value">${escapeHtml(onboarding.goals_metrics || 'N/A')}</div>
-						</div>
-						<div class="detail-item span-2">
-							<label>Feedback/Approval Process</label>
-							<div class="detail-value">${escapeHtml(onboarding.feedback_process || 'N/A')}</div>
+							${lowBudget && isServiceWebsite ? `
+								<div class="form-notice" style="margin-top: 12px; padding: 12px; background: var(--elev); border-radius: 8px;">
+									<p class="muted">💡 For smaller budgets, consider using our template service or consultation package.</p>
+								</div>
+							` : ''}
+						</label>
+						<label>
+							<span>Do you need help with any of these?</span>
+							<div class="checkbox-group">
+								${helpOptions.map(opt => `
+									<label class="checkbox-label">
+										<input type="checkbox" name="needsHelpWith" value="${escapeAttr(opt)}" ${d.needsHelpWith.includes(opt) ? 'checked' : ''}>
+										<span>${escapeHtml(opt)}</span>
+									</label>
+								`).join('')}
+							</div>
+						</label>
+						<label>
+							<span>Ideal launch date</span>
+							<input type="date" name="idealLaunchDate" value="${d.idealLaunchDate || ''}">
+						</label>
+						<label>
+							<span>Preferred communication method <span class="required">*</span></span>
+							<select name="preferredCommunication" required>
+								<option value="">-- Select --</option>
+								<option value="Email" ${d.preferredCommunication === 'Email' ? 'selected' : ''}>Email</option>
+								<option value="WhatsApp" ${d.preferredCommunication === 'WhatsApp' ? 'selected' : ''}>WhatsApp</option>
+								<option value="Zoom" ${d.preferredCommunication === 'Zoom' ? 'selected' : ''}>Zoom</option>
+								<option value="Other" ${d.preferredCommunication === 'Other' ? 'selected' : ''}>Other</option>
+							</select>
+						</label>
+					</div>
+				</div>
+			`;
+		}
+		
+		// Step 5: Creative Direction
+		else if (step === 5) {
+			const hasBrandAssets = d.hasBrandAssets === 'yes';
+			const copyFromDoc = d.hasWebsiteCopy === 'from_doc';
+			
+			stepContent = `
+				<div class="form-step" data-step="5">
+					<h4>Creative Direction & Inspiration</h4>
+					<p class="form-step-description">Collect references for the creative direction</p>
+					<div class="form-fields">
+						<label>
+							<span>Words that describe the style</span>
+							<input type="text" name="styleWords" value="${escapeAttr(d.styleWords)}" placeholder="e.g., modern, minimalist, bold, playful">
+						</label>
+						<label>
+							<span>Do you have existing brand assets?</span>
+							<select name="hasBrandAssets">
+								<option value="">-- Select --</option>
+								<option value="yes" ${d.hasBrandAssets === 'yes' ? 'selected' : ''}>Yes – upload link</option>
+								<option value="not_yet" ${d.hasBrandAssets === 'not_yet' ? 'selected' : ''}>Not yet</option>
+								<option value="waiting" ${d.hasBrandAssets === 'waiting' ? 'selected' : ''}>Waiting for it to be finalized</option>
+							</select>
+						</label>
+						${hasBrandAssets ? `
+							<label>
+								<span>Brand assets link</span>
+								<input type="url" name="brandAssetsLink" value="${escapeAttr(d.brandAssetsLink)}" placeholder="https://drive.google.com/...">
+							</label>
+						` : ''}
+						<label>
+							<span>Do you already have website copy?</span>
+							<select name="hasWebsiteCopy">
+								<option value="">-- Select --</option>
+								<option value="from_website" ${d.hasWebsiteCopy === 'from_website' ? 'selected' : ''}>Yes – use from current website</option>
+								<option value="from_doc" ${d.hasWebsiteCopy === 'from_doc' ? 'selected' : ''}>Yes – share Google doc</option>
+								<option value="not_yet" ${d.hasWebsiteCopy === 'not_yet' ? 'selected' : ''}>Not yet</option>
+							</select>
+						</label>
+						${copyFromDoc ? `
+							<label>
+								<span>Website copy link</span>
+								<input type="url" name="websiteCopyLink" value="${escapeAttr(d.websiteCopyLink)}" placeholder="https://docs.google.com/...">
+							</label>
+						` : ''}
+						<label>
+							<span>Link 2–3 websites you like</span>
+							<div id="inspirationWebsitesContainer">
+								${d.inspirationWebsites.map((url, idx) => `
+									<div class="url-input-group" style="display: flex; gap: 8px; margin-bottom: 8px;">
+										<input type="url" name="inspirationWebsites" value="${escapeAttr(url)}" placeholder="https://example.com" style="flex: 1;">
+										${idx > 0 ? `<button type="button" class="btn-icon-small remove-url-btn" data-index="${idx}">×</button>` : ''}
+									</div>
+								`).join('')}
+								${d.inspirationWebsites.length < 3 ? `
+									<button type="button" class="btn btn-sm" id="addInspirationUrlBtn" style="margin-top: 8px;">+ Add URL</button>
+								` : ''}
+							</div>
+						</label>
+						<label>
+							<span>Pinterest moodboard URL (optional)</span>
+							<input type="url" name="pinterestMoodboardUrl" value="${escapeAttr(d.pinterestMoodboardUrl)}" placeholder="https://pinterest.com/...">
+						</label>
+					</div>
+				</div>
+			`;
+		}
+		
+		// Step 6: Website Structure
+		else if (step === 6) {
+			const pages = ['Home', 'About', 'Contact', 'Services', 'Blog', 'Pricing', 'Portfolio', 'Courses / Academy', 'Other'];
+			const hasBlog = d.neededPages.includes('Blog');
+			const hasCourses = d.neededPages.includes('Courses / Academy');
+			const hasOther = d.neededPages.includes('Other');
+			const isRealEstate = d.websiteType === 'Real estate listing platform';
+			const manyPages = d.neededPages.length > 10;
+			
+			stepContent = `
+				<div class="form-step" data-step="6">
+					<h4>Website Structure (Sitemap & Content)</h4>
+					<p class="form-step-description">Define the size of the project and structure</p>
+					<div class="form-fields">
+						<label>
+							<span>What pages do you need? <span class="required">*</span></span>
+							<div class="checkbox-group">
+								${pages.map(p => `
+									<label class="checkbox-label">
+										<input type="checkbox" name="neededPages" value="${escapeAttr(p)}" ${d.neededPages.includes(p) ? 'checked' : ''}>
+										<span>${escapeHtml(p)}</span>
+									</label>
+								`).join('')}
+							</div>
+							<input type="text" name="otherPages" value="${escapeAttr(d.otherPages)}" placeholder="Please specify other pages" style="margin-top: 8px; display: ${hasOther ? 'block' : 'none'};">
+							${manyPages ? `
+								<div class="form-notice" style="margin-top: 12px; padding: 12px; background: var(--elev); border-radius: 8px;">
+									<p class="muted">📋 This qualifies as a larger project. We'll discuss scope in detail.</p>
+								</div>
+							` : ''}
+						</label>
+						${hasBlog ? `
+							<label>
+								<span>Do you have blog categories?</span>
+								<input type="text" name="blogCategories" value="${escapeAttr(d.blogCategories)}" placeholder="e.g., Design, Development, Marketing">
+							</label>
+						` : ''}
+						${hasCourses ? `
+							<label>
+								<span>Do you need multi-language support?</span>
+								<div class="radio-group">
+									<label class="radio-label"><input type="radio" name="needsMultiLanguage" value="true" ${d.needsMultiLanguage ? 'checked' : ''}><span>Yes</span></label>
+									<label class="radio-label"><input type="radio" name="needsMultiLanguage" value="false" ${!d.needsMultiLanguage ? 'checked' : ''}><span>No</span></label>
+								</div>
+							</label>
+						` : ''}
+						${isRealEstate ? `
+							<label>
+								<span>Property categories</span>
+								<input type="text" name="propertyCategories" value="${escapeAttr(d.propertyCategories)}" placeholder="e.g., Residential, Commercial, Land">
+							</label>
+						` : ''}
+						<label>
+							<span>Do you have a sitemap?</span>
+							<div class="radio-group">
+								<label class="radio-label"><input type="radio" name="hasSitemap" value="true" ${d.hasSitemap ? 'checked' : ''}><span>Yes</span></label>
+								<label class="radio-label"><input type="radio" name="hasSitemap" value="false" ${!d.hasSitemap ? 'checked' : ''}><span>No</span></label>
+							</div>
+						</label>
+						${d.hasSitemap ? `
+							<label>
+								<span>Sitemap URL or upload</span>
+								<input type="url" name="sitemapUrl" value="${escapeAttr(d.sitemapUrl)}" placeholder="https://example.com/sitemap.xml or file link">
+							</label>
+						` : ''}
+					</div>
+				</div>
+			`;
+		}
+		
+		// Step 7: Final Details
+		else if (step === 7) {
+			const languages = ['English', 'Danish', 'German', 'French', 'Spanish', 'Other'];
+			
+			stepContent = `
+				<div class="form-step" data-step="7">
+					<h4>Final Details</h4>
+					<p class="form-step-description">Express preferences or add missing context</p>
+					<div class="form-fields">
+						<label>
+							<span>Preferred languages for website</span>
+							<div class="checkbox-group">
+								${languages.map(lang => `
+									<label class="checkbox-label">
+										<input type="checkbox" name="preferredLanguages" value="${escapeAttr(lang)}" ${d.preferredLanguages.includes(lang) ? 'checked' : ''}>
+										<span>${escapeHtml(lang)}</span>
+									</label>
+								`).join('')}
+							</div>
+						</label>
+						<label>
+							<span>Anything else you'd like us to know? (optional)</span>
+							<textarea name="additionalNotes" rows="4">${escapeHtml(d.additionalNotes)}</textarea>
+						</label>
+						<div class="form-completion-message" style="margin-top: 24px; padding: 16px; background: var(--elev); border-radius: 8px; border-left: 4px solid var(--primary);">
+							<h5 style="margin: 0 0 8px 0;">What happens next?</h5>
+							<p class="muted" style="margin: 0;">
+								After you submit this form, we'll review your information and get back to you within 24-48 hours. 
+								We'll schedule a call to discuss your project in detail and provide a customized proposal.
+							</p>
 						</div>
 					</div>
-					<div class="onboarding-meta">
-						<p class="muted">Last updated: ${onboarding.updated_at ? new Date(onboarding.updated_at).toLocaleString() : 'N/A'}</p>
+				</div>
+			`;
+		}
+		
+		contentDiv.innerHTML = `
+			<div class="onboarding-form-container">
+				<div class="onboarding-form-header">
+					<div class="form-progress">
+						<div class="progress-bar">
+							<div class="progress-fill" style="width: ${(step / formState.totalSteps) * 100}%"></div>
+						</div>
+						<span class="progress-text">Step ${step} of ${formState.totalSteps}</span>
+					</div>
+				</div>
+				<form id="onboardingForm" class="onboarding-form">
+					${stepContent}
+					<div class="form-actions">
+						${step > 1 ? '<button type="button" class="btn" id="prevStepBtn">Previous</button>' : '<div></div>'}
+						${step < formState.totalSteps 
+							? '<button type="button" class="btn primary" id="nextStepBtn">Next</button>'
+							: '<button type="submit" class="btn primary" id="submitFormBtn">Submit</button>'
+						}
+					</div>
+				</form>
+			</div>
+		`;
+		
+		setupFormListeners();
+	}
+	
+	function renderData() {
+		const o = onboarding;
+		contentDiv.innerHTML = `
+			<div class="onboarding-details">
+				<div class="onboarding-section">
+					<h4>Basic Information</h4>
+					<div class="detail-grid">
+						<div class="detail-item">
+							<label>Full Name</label>
+							<div class="detail-value">${escapeHtml(o.full_name || o.contact_name || 'N/A')}</div>
+						</div>
+						<div class="detail-item">
+							<label>Email</label>
+							<div class="detail-value">${escapeHtml(o.contact_email || 'N/A')}</div>
+						</div>
+						<div class="detail-item">
+							<label>Company Name</label>
+							<div class="detail-value">${escapeHtml(o.company_name || 'N/A')}</div>
+						</div>
+						<div class="detail-item">
+							<label>Role</label>
+							<div class="detail-value">${escapeHtml(o.role || 'N/A')}</div>
+						</div>
+						${o.current_website_url ? `
+							<div class="detail-item">
+								<label>Current Website</label>
+								<div class="detail-value"><a href="${escapeAttr(o.current_website_url)}" target="_blank">${escapeHtml(o.current_website_url)}</a></div>
+							</div>
+						` : ''}
+					</div>
+				</div>
+				
+				${o.services_interested && o.services_interested.length > 0 ? `
+					<div class="onboarding-section">
+						<h4>Project Details</h4>
+						<div class="detail-grid">
+							<div class="detail-item">
+								<label>Services Interested</label>
+								<div class="detail-value">
+									${o.services_interested.map(s => `<span class="chip">${escapeHtml(s)}</span>`).join(' ')}
+								</div>
+							</div>
+							${o.website_type ? `
+								<div class="detail-item">
+									<label>Website Type</label>
+									<div class="detail-value">${escapeHtml(o.website_type)}</div>
+								</div>
+							` : ''}
+							${o.expected_budget ? `
+								<div class="detail-item">
+									<label>Expected Budget</label>
+									<div class="detail-value">${escapeHtml(o.expected_budget)}</div>
+								</div>
+							` : ''}
+							${o.ideal_launch_date ? `
+								<div class="detail-item">
+									<label>Ideal Launch Date</label>
+									<div class="detail-value">${new Date(o.ideal_launch_date).toLocaleDateString()}</div>
+								</div>
+							` : ''}
+							${o.preferred_communication ? `
+								<div class="detail-item">
+									<label>Preferred Communication</label>
+									<div class="detail-value">${escapeHtml(o.preferred_communication)}</div>
+								</div>
+							` : ''}
+						</div>
+					</div>
+				` : ''}
+				
+				${(o.business_description || o.main_goals || o.what_makes_stand_out || o.target_customer) ? `
+					<div class="onboarding-section">
+						<h4>Business Context</h4>
+						<div class="detail-grid">
+							${o.business_description ? `
+								<div class="detail-item span-2">
+									<label>Business Description</label>
+									<div class="detail-value">${escapeHtml(o.business_description)}</div>
+								</div>
+							` : ''}
+							${o.main_goals ? `
+								<div class="detail-item span-2">
+									<label>Main Goals</label>
+									<div class="detail-value">${escapeHtml(o.main_goals)}</div>
+								</div>
+							` : ''}
+							${o.what_makes_stand_out ? `
+								<div class="detail-item span-2">
+									<label>What Makes You Stand Out</label>
+									<div class="detail-value">${escapeHtml(o.what_makes_stand_out)}</div>
+								</div>
+							` : ''}
+							${o.target_customer ? `
+								<div class="detail-item span-2">
+									<label>Target Customer</label>
+									<div class="detail-value">${escapeHtml(o.target_customer)}</div>
+								</div>
+							` : ''}
+						</div>
+					</div>
+				` : ''}
+				
+				<div class="onboarding-meta">
+					<p class="muted">Last updated: ${o.updated_at ? new Date(o.updated_at).toLocaleString() : 'N/A'}</p>
+				</div>
+			</div>
+		`;
+	}
+	
+	function setupFormListeners() {
+		// Clean up old listeners first
+		cleanupEventListeners();
+		
+		// Next button
+		const nextBtn = document.getElementById('nextStepBtn');
+		if (nextBtn) {
+			addEventListenerWithCleanup(nextBtn, 'click', () => {
+				if (validateStep()) {
+					saveStepData();
+					formState.currentStep++;
+					renderForm();
+				}
+			});
+		}
+		
+		// Previous button
+		const prevBtn = document.getElementById('prevStepBtn');
+		if (prevBtn) {
+			addEventListenerWithCleanup(prevBtn, 'click', () => {
+				formState.currentStep--;
+				renderForm();
+			});
+		}
+		
+		// Form submission
+		const form = document.getElementById('onboardingForm');
+		if (form) {
+			addEventListenerWithCleanup(form, 'submit', async (e) => {
+				e.preventDefault();
+				if (validateStep()) {
+					saveStepData();
+					await submitForm();
+				}
+			});
+		}
+		
+		// Dynamic handlers
+		setupDynamicHandlers();
+	}
+	
+	function setupDynamicHandlers() {
+		// Services checkbox - show/hide other services
+		document.querySelectorAll('input[name="servicesInterested"]').forEach(cb => {
+			addEventListenerWithCleanup(cb, 'change', () => {
+				const checked = Array.from(document.querySelectorAll('input[name="servicesInterested"]:checked')).map(c => c.value);
+				formState.data.servicesInterested = checked;
+				
+				// Show/hide "Other" input
+				const otherInput = document.querySelector('input[name="otherServices"]');
+				if (otherInput) {
+					otherInput.style.display = checked.includes('Other') ? 'block' : 'none';
+				}
+				
+				// Check for migration
+				formState.data.needsMigration = checked.some(s => s.toLowerCase().includes('migration'));
+				
+				// Re-render to show conditional fields
+				renderForm();
+			});
+		});
+		
+		// Brand assets dropdown
+		const brandAssetsSelect = document.querySelector('select[name="hasBrandAssets"]');
+		if (brandAssetsSelect) {
+			addEventListenerWithCleanup(brandAssetsSelect, 'change', () => {
+				formState.data.hasBrandAssets = brandAssetsSelect.value;
+				renderForm();
+			});
+		}
+		
+		// Website copy dropdown
+		const copySelect = document.querySelector('select[name="hasWebsiteCopy"]');
+		if (copySelect) {
+			addEventListenerWithCleanup(copySelect, 'change', () => {
+				formState.data.hasWebsiteCopy = copySelect.value;
+				renderForm();
+			});
+		}
+		
+		// Add inspiration URL
+		const addUrlBtn = document.getElementById('addInspirationUrlBtn');
+		if (addUrlBtn) {
+			addEventListenerWithCleanup(addUrlBtn, 'click', () => {
+				if (formState.data.inspirationWebsites.length < 3) {
+					formState.data.inspirationWebsites.push('');
+					renderForm();
+				}
+			});
+		}
+		
+		// Remove URL buttons
+		document.querySelectorAll('.remove-url-btn').forEach(btn => {
+			addEventListenerWithCleanup(btn, 'click', (e) => {
+				const index = parseInt(e.target.dataset.index || e.target.closest('.remove-url-btn')?.dataset.index || '0');
+				if (!isNaN(index) && index > 0) {
+					formState.data.inspirationWebsites.splice(index, 1);
+					renderForm();
+				}
+			});
+		});
+		
+		// Sitemap radio
+		document.querySelectorAll('input[name="hasSitemap"]').forEach(radio => {
+			addEventListenerWithCleanup(radio, 'change', () => {
+				formState.data.hasSitemap = radio.value === 'true';
+				renderForm();
+			});
+		});
+		
+		// Needed pages checkbox
+		document.querySelectorAll('input[name="neededPages"]').forEach(cb => {
+			addEventListenerWithCleanup(cb, 'change', () => {
+				const checked = Array.from(document.querySelectorAll('input[name="neededPages"]:checked')).map(c => c.value);
+				formState.data.neededPages = checked;
+				renderForm();
+			});
+		});
+	}
+	
+	function validateStep() {
+		const stepElement = document.querySelector(`[data-step="${formState.currentStep}"]`);
+		if (!stepElement) return true;
+		
+		// Remove previous error messages
+		stepElement.querySelectorAll('.field-error').forEach(el => el.remove());
+		
+		const requiredFields = stepElement.querySelectorAll('[required]');
+		let isValid = true;
+		let firstError = null;
+		
+		requiredFields.forEach(field => {
+			if (!field.value.trim()) {
+				isValid = false;
+				field.style.borderColor = 'var(--danger)';
+				
+				// Add inline error message
+				const errorMsg = document.createElement('div');
+				errorMsg.className = 'field-error';
+				errorMsg.style.color = 'var(--danger)';
+				errorMsg.style.fontSize = '0.875rem';
+				errorMsg.style.marginTop = '4px';
+				errorMsg.textContent = 'This field is required';
+				field.parentElement.appendChild(errorMsg);
+				
+				if (!firstError) {
+					firstError = field;
+				}
+			} else {
+				field.style.borderColor = '';
+			}
+		});
+		
+		if (!isValid) {
+			// Scroll to first error
+			if (firstError) {
+				firstError.scrollIntoView({ behavior: 'smooth', block: 'center' });
+				firstError.focus();
+			}
+		}
+		
+		return isValid;
+	}
+	
+	function saveStepData() {
+		const form = document.getElementById('onboardingForm');
+		if (!form) return;
+		
+		const formData = new FormData(form);
+		const d = formState.data;
+		
+		// Save all form data
+		d.fullName = formData.get('fullName') || '';
+		d.email = formData.get('email') || '';
+		d.companyName = formData.get('companyName') || '';
+		d.role = formData.get('role') || '';
+		d.currentWebsiteUrl = formData.get('currentWebsiteUrl') || '';
+		
+		d.servicesInterested = formData.getAll('servicesInterested');
+		d.websiteType = formData.get('websiteType') || '';
+		d.needsBranding = formData.get('needsBranding') === 'true';
+		d.needsMigration = formData.get('needsMigration') === 'true';
+		d.migrationFromPlatform = formData.get('migrationFromPlatform') || '';
+		d.otherServices = formData.get('otherServices') || '';
+		
+		d.businessDescription = formData.get('businessDescription') || '';
+		d.mainGoals = formData.get('mainGoals') || '';
+		d.whatMakesStandOut = formData.get('whatMakesStandOut') || '';
+		d.targetCustomer = formData.get('targetCustomer') || '';
+		
+		d.expectedBudget = formData.get('expectedBudget') || '';
+		d.needsHelpWith = formData.getAll('needsHelpWith');
+		d.idealLaunchDate = formData.get('idealLaunchDate') || '';
+		d.preferredCommunication = formData.get('preferredCommunication') || '';
+		
+		d.styleWords = formData.get('styleWords') || '';
+		d.hasBrandAssets = formData.get('hasBrandAssets') || '';
+		d.brandAssetsLink = formData.get('brandAssetsLink') || '';
+		d.hasWebsiteCopy = formData.get('hasWebsiteCopy') || '';
+		d.websiteCopyLink = formData.get('websiteCopyLink') || '';
+		d.inspirationWebsites = formData.getAll('inspirationWebsites').filter(url => url.trim());
+		d.pinterestMoodboardUrl = formData.get('pinterestMoodboardUrl') || '';
+		
+		d.neededPages = formData.getAll('neededPages');
+		d.hasSitemap = formData.get('hasSitemap') === 'true';
+		d.sitemapUrl = formData.get('sitemapUrl') || '';
+		d.blogCategories = formData.get('blogCategories') || '';
+		d.needsMultiLanguage = formData.get('needsMultiLanguage') === 'true';
+		d.propertyCategories = formData.get('propertyCategories') || '';
+		d.otherPages = formData.get('otherPages') || '';
+		
+		d.preferredLanguages = formData.getAll('preferredLanguages');
+		d.additionalNotes = formData.get('additionalNotes') || '';
+	}
+	
+	async function submitForm() {
+		try {
+			const submitBtn = document.getElementById('submitFormBtn');
+			if (submitBtn) {
+				submitBtn.disabled = true;
+				submitBtn.textContent = 'Submitting...';
+			}
+			
+			const d = formState.data;
+			
+			// Log data being sent (for debugging)
+			console.log('Submitting onboarding data:', d);
+			
+			const onboardingData = {
+				full_name: d.fullName || null,
+				contact_email: d.email || null,
+				company_name: d.companyName || null,
+				role: d.role || null,
+				current_website_url: d.currentWebsiteUrl || null,
+				services_interested: Array.isArray(d.servicesInterested) ? d.servicesInterested : [],
+				website_type: d.websiteType || null,
+				needs_branding: Boolean(d.needsBranding),
+				needs_migration: Boolean(d.needsMigration),
+				migration_from_platform: d.migrationFromPlatform || null,
+				other_services: d.otherServices || null,
+				business_description: d.businessDescription || null,
+				main_goals: d.mainGoals || null,
+				what_makes_stand_out: d.whatMakesStandOut || null,
+				target_customer: d.targetCustomer || null,
+				expected_budget: d.expectedBudget || null,
+				needs_help_with: Array.isArray(d.needsHelpWith) ? d.needsHelpWith : [],
+				ideal_launch_date: d.idealLaunchDate || null,
+				preferred_communication: d.preferredCommunication || null,
+				style_words: d.styleWords || null,
+				has_brand_assets: d.hasBrandAssets || null,
+				brand_assets_link: d.brandAssetsLink || null,
+				has_website_copy: d.hasWebsiteCopy || null,
+				website_copy_link: d.websiteCopyLink || null,
+				inspiration_websites: Array.isArray(d.inspirationWebsites) ? d.inspirationWebsites.filter(url => url && url.trim()) : [],
+				pinterest_moodboard_url: d.pinterestMoodboardUrl || null,
+				needed_pages: Array.isArray(d.neededPages) ? d.neededPages : [],
+				has_sitemap: Boolean(d.hasSitemap),
+				sitemap_url: d.sitemapUrl || null,
+				blog_categories: d.blogCategories || null,
+				needs_multi_language: Boolean(d.needsMultiLanguage),
+				property_categories: d.propertyCategories || null,
+				other_pages: d.otherPages || null,
+				preferred_languages: Array.isArray(d.preferredLanguages) ? d.preferredLanguages : [],
+				additional_notes: d.additionalNotes || null
+			};
+			
+			console.log('Processed onboarding data:', onboardingData);
+			
+			const result = await saveClientOnboarding(project.id, onboardingData);
+			console.log('Save result:', result);
+			
+			// Better success message
+			alert('Onboarding form submitted successfully!');
+			window.location.reload();
+			
+		} catch (error) {
+			console.error('Error submitting form:', error);
+			console.error('Error details:', {
+				message: error.message,
+				code: error.code,
+				details: error.details,
+				hint: error.hint
+			});
+			
+			// More detailed error message
+			const errorMsg = error.message || error.details || 'Unknown error';
+			alert(`Failed to submit form: ${errorMsg}\n\nCheck the browser console for more details.`);
+			
+			const submitBtn = document.getElementById('submitFormBtn');
+			if (submitBtn) {
+				submitBtn.disabled = false;
+				submitBtn.textContent = 'Submit';
+			}
+		}
+	}
+	
+	// Initial render
+	if (isEditing) {
+		renderForm();
+	} else {
+		renderData();
+	}
+	
+	// Edit button handler
+	document.getElementById('editOnboardingBtn')?.addEventListener('click', () => {
+		isEditing = true;
+		renderForm();
+	});
+}
+
+// Details Page - Admin review and confirmation of customer inputs + admin-only fields
+async function renderDetails(project) {
+	console.log('renderDetails called with project:', project);
+	
+	if (!project) {
+		appRoot.innerHTML = `
+			<section class="panel section">
+				<div class="section-header">
+					<h3 style="margin:0;">Project Details</h3>
+				</div>
+				<div class="empty-state">
+					<div class="empty-kicker">No project selected</div>
+					<div class="empty-title">Please select a project to view details</div>
+				</div>
+			</section>
+		`;
+		return;
+	}
+	
+	const userRole = getCurrentUserRole();
+	console.log('User role:', userRole);
+	const isAdminUser = userRole === "admin";
+	
+	if (!isAdminUser) {
+		appRoot.innerHTML = `
+			<section class="panel section">
+				<div class="empty-state">
+					<div class="empty-kicker">Access Denied</div>
+					<div class="empty-title">This page is only available to administrators</div>
+				</div>
+			</section>
+		`;
+		return;
+	}
+	
+	// Get onboarding data
+	console.log('Fetching onboarding data for project:', project.id);
+	console.log('Project object:', project);
+	let onboarding;
+	try {
+		onboarding = await getClientOnboarding(project.id);
+		console.log('Onboarding data retrieved:', onboarding);
+		if (onboarding) {
+			console.log('Onboarding data keys:', Object.keys(onboarding));
+			console.log('Sample fields:', {
+				full_name: onboarding.full_name,
+				company_name: onboarding.company_name,
+				contact_email: onboarding.contact_email
+			});
+		} else {
+			console.log('No onboarding data found for this project');
+		}
+	} catch (error) {
+		console.error('Error fetching onboarding data:', error);
+		console.error('Error details:', error);
+		onboarding = null;
+	}
+	
+	const projectStatus = project.projectStatus || 'draft';
+	const isDraft = projectStatus === 'draft';
+	
+	appRoot.innerHTML = `
+		<section class="panel section">
+			<div class="section-header">
+				<div>
+					<h2 style="margin:0;">Project Details</h2>
+					<p class="muted" style="margin:4px 0 0 0;">Review and confirm customer information, then add project details</p>
+				</div>
+				<div class="section-actions">
+					<span class="chip ${isDraft ? 'warning' : projectStatus === 'active' ? 'ok' : 'muted'}">
+						${isDraft ? 'Not Started' : projectStatus === 'active' ? 'Active' : projectStatus === 'completed' ? 'Completed' : 'On Hold'}
+					</span>
+				</div>
+			</div>
+			
+			${!onboarding ? `
+				<div class="empty-state" style="margin-top: 32px;">
+					<div class="empty-kicker">No onboarding data</div>
+					<div class="empty-title">This project doesn't have any onboarding information yet</div>
+					<div class="empty-actions">
+						<a href="#/onboarding" class="btn primary">Fill Out Onboarding Form</a>
 					</div>
 				</div>
 			` : `
-				<div class="empty-state">
-					<div class="empty-kicker">No onboarding data</div>
-					<div class="empty-title">Client onboarding form has not been submitted yet</div>
-					<div class="empty-actions">
-						<p class="muted">Set up your Tally form webhook to automatically receive client onboarding data.</p>
-						<p class="muted">Webhook URL: <code>https://YOUR_PROJECT.supabase.co/functions/v1/tally-webhook?project_id=${project.id}</code></p>
+				<div class="details-container">
+					<!-- Customer Inputs Section (Editable) -->
+					<div class="details-section">
+						<div class="details-section-header">
+							<h3>Customer Information</h3>
+							<button class="btn btn-sm" id="editCustomerInfoBtn">${onboarding ? 'Edit' : 'Add'}</button>
+						</div>
+						<div id="customerInfoDisplay" class="details-content">
+							${renderCustomerInfoDisplay(onboarding)}
+						</div>
+						<div id="customerInfoEdit" class="details-content" style="display: none;">
+							${renderCustomerInfoEdit(onboarding)}
+						</div>
+					</div>
+					
+					<!-- Admin-Only Fields Section -->
+					<div class="details-section">
+						<div class="details-section-header">
+							<h3>Additional Project Details (Admin Only)</h3>
+						</div>
+						<div class="details-content">
+							${renderAdminFields(project)}
+						</div>
+					</div>
+					
+					<!-- Action Buttons -->
+					<div class="details-actions" style="margin-top: 32px; padding-top: 24px; border-top: 1px solid var(--border);">
+						<div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+							${isDraft ? `
+								<button class="btn primary" id="startProjectBtn">
+									🚀 Start Project
+								</button>
+							` : `
+								<div class="form-notice" style="padding: 16px; background: var(--elev); border-radius: 8px; flex: 1;">
+									<p style="margin: 0; color: var(--text-secondary);">
+										✅ This project has been started. You can manage it from the other pages.
+									</p>
+								</div>
+							`}
+							<button class="btn" id="deleteProjectBtn" style="background: var(--danger); color: white; border-color: var(--danger);">
+								🗑️ Delete Project
+							</button>
+						</div>
+						${isDraft ? `
+							<p class="muted" style="margin-top: 12px; font-size: 0.9rem;">
+								Once you start the project, it will move to "Active" status and become available in the project workflow.
+							</p>
+						` : ''}
 					</div>
 				</div>
 			`}
 		</section>
 	`;
+	
+	// Setup event listeners
+	setupDetailsListeners(project, onboarding, isDraft);
 }
+
+function renderCustomerInfoDisplay(onboarding) {
+	if (!onboarding) return '<p class="muted">No onboarding data available</p>';
+	
+	const o = onboarding;
+	
+	// Debug: log all onboarding data
+	console.log('renderCustomerInfoDisplay - Full onboarding object:', o);
+	console.log('renderCustomerInfoDisplay - All keys:', Object.keys(o));
+	
+	return `
+		<!-- Step 1: Basic Info -->
+		<div style="margin-bottom: 32px;">
+			<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 1: Basic Information</h4>
+			<div class="detail-grid">
+				<div class="detail-item">
+					<label>Full Name</label>
+					<div class="detail-value">${escapeHtml(o.full_name || o.contact_name || 'Not provided')}</div>
+				</div>
+				<div class="detail-item">
+					<label>Email</label>
+					<div class="detail-value">${escapeHtml(o.contact_email || 'Not provided')}</div>
+				</div>
+				<div class="detail-item">
+					<label>Company Name</label>
+					<div class="detail-value">${escapeHtml(o.company_name || 'Not provided')}</div>
+				</div>
+				<div class="detail-item">
+					<label>Role</label>
+					<div class="detail-value">${escapeHtml(o.role || 'Not provided')}</div>
+				</div>
+				<div class="detail-item">
+					<label>Current Website</label>
+					<div class="detail-value">${o.current_website_url ? `<a href="${escapeAttr(o.current_website_url)}" target="_blank">${escapeHtml(o.current_website_url)}</a>` : 'Not provided'}</div>
+				</div>
+			</div>
+		</div>
+		
+		<!-- Step 2: Project Type & Services -->
+		<div style="margin-bottom: 32px;">
+			<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 2: Project Type & Services</h4>
+			<div class="detail-grid">
+				<div class="detail-item">
+					<label>Website Type</label>
+					<div class="detail-value">${escapeHtml(o.website_type || 'Not provided')}</div>
+				</div>
+				<div class="detail-item">
+					<label>Services Interested</label>
+					<div class="detail-value">
+						${o.services_interested && Array.isArray(o.services_interested) && o.services_interested.length > 0 
+							? o.services_interested.map(s => `<span class="chip">${escapeHtml(s)}</span>`).join(' ')
+							: 'Not provided'}
+					</div>
+				</div>
+				<div class="detail-item">
+					<label>Needs Branding</label>
+					<div class="detail-value">${o.needs_branding ? 'Yes' : 'No'}</div>
+				</div>
+				<div class="detail-item">
+					<label>Needs Migration</label>
+					<div class="detail-value">${o.needs_migration ? 'Yes' : 'No'}</div>
+				</div>
+				<div class="detail-item">
+					<label>Migration From Platform</label>
+					<div class="detail-value">${escapeHtml(o.migration_from_platform || 'Not provided')}</div>
+				</div>
+				<div class="detail-item span-2">
+					<label>Other Services</label>
+					<div class="detail-value">${escapeHtml(o.other_services || 'Not provided')}</div>
+				</div>
+			</div>
+		</div>
+		
+		<!-- Step 3: Business Details -->
+		<div style="margin-bottom: 32px;">
+			<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 3: Business Details</h4>
+			<div class="detail-grid">
+				<div class="detail-item span-2">
+					<label>Business Description</label>
+					<div class="detail-value">${escapeHtml(o.business_description || 'Not provided')}</div>
+				</div>
+				<div class="detail-item span-2">
+					<label>Main Goals</label>
+					<div class="detail-value">${escapeHtml(o.main_goals || 'Not provided')}</div>
+				</div>
+				<div class="detail-item span-2">
+					<label>What Makes You Stand Out</label>
+					<div class="detail-value">${escapeHtml(o.what_makes_stand_out || 'Not provided')}</div>
+				</div>
+				<div class="detail-item span-2">
+					<label>Target Customer</label>
+					<div class="detail-value">${escapeHtml(o.target_customer || 'Not provided')}</div>
+				</div>
+			</div>
+		</div>
+		
+		<!-- Step 4: Budget, Timeline & Readiness -->
+		<div style="margin-bottom: 32px;">
+			<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 4: Budget, Timeline & Readiness</h4>
+			<div class="detail-grid">
+				<div class="detail-item">
+					<label>Expected Budget</label>
+					<div class="detail-value">${escapeHtml(o.expected_budget || 'Not provided')}</div>
+				</div>
+				<div class="detail-item">
+					<label>Needs Help With</label>
+					<div class="detail-value">
+						${o.needs_help_with && Array.isArray(o.needs_help_with) && o.needs_help_with.length > 0
+							? o.needs_help_with.map(item => `<span class="chip">${escapeHtml(item)}</span>`).join(' ')
+							: 'Not provided'}
+					</div>
+				</div>
+				<div class="detail-item">
+					<label>Ideal Launch Date</label>
+					<div class="detail-value">${o.ideal_launch_date ? new Date(o.ideal_launch_date).toLocaleDateString() : 'Not provided'}</div>
+				</div>
+				<div class="detail-item">
+					<label>Preferred Communication</label>
+					<div class="detail-value">${escapeHtml(o.preferred_communication || 'Not provided')}</div>
+				</div>
+			</div>
+		</div>
+		
+		<!-- Step 5: Creative Direction -->
+		<div style="margin-bottom: 32px;">
+			<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 5: Creative Direction</h4>
+			<div class="detail-grid">
+				<div class="detail-item span-2">
+					<label>Style Words</label>
+					<div class="detail-value">${escapeHtml(o.style_words || 'Not provided')}</div>
+				</div>
+				<div class="detail-item">
+					<label>Has Brand Assets</label>
+					<div class="detail-value">${escapeHtml(o.has_brand_assets || 'Not provided')}</div>
+				</div>
+				<div class="detail-item">
+					<label>Brand Assets Link</label>
+					<div class="detail-value">${o.brand_assets_link ? `<a href="${escapeAttr(o.brand_assets_link)}" target="_blank">${escapeHtml(o.brand_assets_link)}</a>` : 'Not provided'}</div>
+				</div>
+				<div class="detail-item">
+					<label>Has Website Copy</label>
+					<div class="detail-value">${escapeHtml(o.has_website_copy || 'Not provided')}</div>
+				</div>
+				<div class="detail-item">
+					<label>Website Copy Link</label>
+					<div class="detail-value">${o.website_copy_link ? `<a href="${escapeAttr(o.website_copy_link)}" target="_blank">${escapeHtml(o.website_copy_link)}</a>` : 'Not provided'}</div>
+				</div>
+				<div class="detail-item span-2">
+					<label>Inspiration Websites</label>
+					<div class="detail-value">
+						${o.inspiration_websites && Array.isArray(o.inspiration_websites) && o.inspiration_websites.length > 0
+							? o.inspiration_websites.map(url => `<a href="${escapeAttr(url)}" target="_blank" style="display: block; margin-bottom: 4px;">${escapeHtml(url)}</a>`).join('')
+							: 'Not provided'}
+					</div>
+				</div>
+				<div class="detail-item">
+					<label>Pinterest Moodboard</label>
+					<div class="detail-value">${o.pinterest_moodboard_url ? `<a href="${escapeAttr(o.pinterest_moodboard_url)}" target="_blank">${escapeHtml(o.pinterest_moodboard_url)}</a>` : 'Not provided'}</div>
+				</div>
+			</div>
+		</div>
+		
+		<!-- Step 6: Website Structure -->
+		<div style="margin-bottom: 32px;">
+			<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 6: Website Structure</h4>
+			<div class="detail-grid">
+				<div class="detail-item">
+					<label>Needed Pages</label>
+					<div class="detail-value">
+						${o.needed_pages && Array.isArray(o.needed_pages) && o.needed_pages.length > 0
+							? o.needed_pages.map(page => `<span class="chip">${escapeHtml(page)}</span>`).join(' ')
+							: 'Not provided'}
+					</div>
+				</div>
+				<div class="detail-item">
+					<label>Has Sitemap</label>
+					<div class="detail-value">${o.has_sitemap !== undefined && o.has_sitemap !== null ? (o.has_sitemap ? 'Yes' : 'No') : 'Not provided'}</div>
+				</div>
+				<div class="detail-item">
+					<label>Sitemap URL</label>
+					<div class="detail-value">${o.sitemap_url ? `<a href="${escapeAttr(o.sitemap_url)}" target="_blank">${escapeHtml(o.sitemap_url)}</a>` : 'Not provided'}</div>
+				</div>
+				<div class="detail-item">
+					<label>Blog Categories</label>
+					<div class="detail-value">${escapeHtml(o.blog_categories || 'Not provided')}</div>
+				</div>
+				<div class="detail-item">
+					<label>Needs Multi-Language</label>
+					<div class="detail-value">${o.needs_multi_language !== undefined && o.needs_multi_language !== null ? (o.needs_multi_language ? 'Yes' : 'No') : 'Not provided'}</div>
+				</div>
+				<div class="detail-item">
+					<label>Property Categories</label>
+					<div class="detail-value">${escapeHtml(o.property_categories || 'Not provided')}</div>
+				</div>
+				<div class="detail-item span-2">
+					<label>Other Pages</label>
+					<div class="detail-value">${escapeHtml(o.other_pages || 'Not provided')}</div>
+				</div>
+			</div>
+		</div>
+		
+		<!-- Step 7: Final Details -->
+		<div style="margin-bottom: 32px;">
+			<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 7: Final Details</h4>
+			<div class="detail-grid">
+				<div class="detail-item">
+					<label>Preferred Languages</label>
+					<div class="detail-value">
+						${o.preferred_languages && Array.isArray(o.preferred_languages) && o.preferred_languages.length > 0
+							? o.preferred_languages.map(lang => `<span class="chip">${escapeHtml(lang)}</span>`).join(' ')
+							: 'Not provided'}
+					</div>
+				</div>
+				<div class="detail-item span-2">
+					<label>Additional Notes</label>
+					<div class="detail-value">${escapeHtml(o.additional_notes || 'Not provided')}</div>
+				</div>
+			</div>
+		</div>
+	`;
+}
+
+function renderCustomerInfoEdit(onboarding) {
+	const o = onboarding || {};
+	const websiteTypes = ['Service website', 'E-commerce', 'SaaS/Product site', 'Portfolio', 'Blog/Content site', 'Real estate listing platform', 'Other'];
+	const services = ['Branding / Rebranding', 'Website design', 'Website development', 'Full website design + development', 'Other'];
+	const needsHelpWithOptions = ['Content creation', 'SEO optimization', 'Social media integration', 'Analytics setup', 'Other'];
+	const neededPagesOptions = ['Home', 'About', 'Services', 'Portfolio', 'Blog', 'Contact', 'Other'];
+	const preferredLanguagesOptions = ['English', 'Spanish', 'French', 'German', 'Danish', 'Other'];
+	
+	return `
+		<form id="customerInfoEditForm" class="form-fields" style="display: grid; gap: 24px;">
+			<!-- Step 1: Basic Info -->
+			<div style="border-bottom: 1px solid var(--border); padding-bottom: 20px;">
+				<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 1: Basic Information</h4>
+				<div class="grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
+					<label>
+						<span>Full Name</span>
+						<input type="text" name="fullName" value="${escapeAttr(o.full_name || o.contact_name || '')}">
+					</label>
+					<label>
+						<span>Email</span>
+						<input type="email" name="email" value="${escapeAttr(o.contact_email || '')}">
+					</label>
+					<label>
+						<span>Company Name</span>
+						<input type="text" name="companyName" value="${escapeAttr(o.company_name || '')}">
+					</label>
+					<label>
+						<span>Role</span>
+						<select name="role">
+							<option value="">-- Select --</option>
+							<option value="CEO" ${o.role === 'CEO' ? 'selected' : ''}>CEO</option>
+							<option value="Founder" ${o.role === 'Founder' ? 'selected' : ''}>Founder</option>
+							<option value="Marketing Lead" ${o.role === 'Marketing Lead' ? 'selected' : ''}>Marketing Lead</option>
+							<option value="Designer" ${o.role === 'Designer' ? 'selected' : ''}>Designer</option>
+							<option value="Other" ${o.role === 'Other' ? 'selected' : ''}>Other</option>
+						</select>
+					</label>
+					<label class="span-2">
+						<span>Current Website URL</span>
+						<input type="url" name="currentWebsiteUrl" value="${escapeAttr(o.current_website_url || '')}" placeholder="https://example.com">
+					</label>
+				</div>
+			</div>
+			
+			<!-- Step 2: Project Type & Services -->
+			<div style="border-bottom: 1px solid var(--border); padding-bottom: 20px;">
+				<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 2: Project Type & Services</h4>
+				<div style="display: grid; gap: 16px;">
+					<label>
+						<span>Website Type</span>
+						<select name="websiteType">
+							<option value="">-- Select --</option>
+							${websiteTypes.map(t => `<option value="${escapeAttr(t)}" ${o.website_type === t ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('')}
+						</select>
+					</label>
+					<label>
+						<span>Services Interested</span>
+						<div class="checkbox-group">
+							${services.map(s => {
+								const checked = Array.isArray(o.services_interested) && o.services_interested.includes(s);
+								return `<label class="checkbox-label">
+									<input type="checkbox" name="servicesInterested" value="${escapeAttr(s)}" ${checked ? 'checked' : ''}>
+									<span>${escapeHtml(s)}</span>
+								</label>`;
+							}).join('')}
+						</div>
+					</label>
+					<label>
+						<span>Needs Branding</span>
+						<div class="radio-group">
+							<label class="radio-label"><input type="radio" name="needsBranding" value="true" ${o.needs_branding ? 'checked' : ''}><span>Yes</span></label>
+							<label class="radio-label"><input type="radio" name="needsBranding" value="false" ${!o.needs_branding ? 'checked' : ''}><span>No</span></label>
+						</div>
+					</label>
+					<label>
+						<span>Needs Migration</span>
+						<div class="radio-group">
+							<label class="radio-label"><input type="radio" name="needsMigration" value="true" ${o.needs_migration ? 'checked' : ''}><span>Yes</span></label>
+							<label class="radio-label"><input type="radio" name="needsMigration" value="false" ${!o.needs_migration ? 'checked' : ''}><span>No</span></label>
+						</div>
+					</label>
+					<label>
+						<span>Migration From Platform</span>
+						<input type="text" name="migrationFromPlatform" value="${escapeAttr(o.migration_from_platform || '')}" placeholder="e.g., WordPress, Shopify, Wix">
+					</label>
+					<label>
+						<span>Other Services</span>
+						<input type="text" name="otherServices" value="${escapeAttr(o.other_services || '')}">
+					</label>
+				</div>
+			</div>
+			
+			<!-- Step 3: Business Details -->
+			<div style="border-bottom: 1px solid var(--border); padding-bottom: 20px;">
+				<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 3: Business Details</h4>
+				<div style="display: grid; gap: 16px;">
+					<label>
+						<span>Business Description</span>
+						<textarea name="businessDescription" rows="4">${escapeHtml(o.business_description || '')}</textarea>
+					</label>
+					<label>
+						<span>Main Goals</span>
+						<textarea name="mainGoals" rows="4">${escapeHtml(o.main_goals || '')}</textarea>
+					</label>
+					<label>
+						<span>What Makes You Stand Out</span>
+						<textarea name="whatMakesStandOut" rows="4">${escapeHtml(o.what_makes_stand_out || '')}</textarea>
+					</label>
+					<label>
+						<span>Target Customer</span>
+						<textarea name="targetCustomer" rows="4">${escapeHtml(o.target_customer || '')}</textarea>
+					</label>
+				</div>
+			</div>
+			
+			<!-- Step 4: Budget, Timeline & Readiness -->
+			<div style="border-bottom: 1px solid var(--border); padding-bottom: 20px;">
+				<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 4: Budget, Timeline & Readiness</h4>
+				<div class="grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
+					<label>
+						<span>Expected Budget</span>
+						<input type="text" name="expectedBudget" value="${escapeAttr(o.expected_budget || '')}">
+					</label>
+					<label>
+						<span>Ideal Launch Date</span>
+						<input type="date" name="idealLaunchDate" value="${o.ideal_launch_date ? o.ideal_launch_date.split('T')[0] : ''}">
+					</label>
+					<label>
+						<span>Preferred Communication</span>
+						<input type="text" name="preferredCommunication" value="${escapeAttr(o.preferred_communication || '')}">
+					</label>
+					<label>
+						<span>Needs Help With</span>
+						<div class="checkbox-group">
+							${needsHelpWithOptions.map(opt => {
+								const checked = Array.isArray(o.needs_help_with) && o.needs_help_with.includes(opt);
+								return `<label class="checkbox-label">
+									<input type="checkbox" name="needsHelpWith" value="${escapeAttr(opt)}" ${checked ? 'checked' : ''}>
+									<span>${escapeHtml(opt)}</span>
+								</label>`;
+							}).join('')}
+						</div>
+					</label>
+				</div>
+			</div>
+			
+			<!-- Step 5: Creative Direction -->
+			<div style="border-bottom: 1px solid var(--border); padding-bottom: 20px;">
+				<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 5: Creative Direction</h4>
+				<div style="display: grid; gap: 16px;">
+					<label>
+						<span>Style Words</span>
+						<input type="text" name="styleWords" value="${escapeAttr(o.style_words || '')}">
+					</label>
+					<label>
+						<span>Has Brand Assets</span>
+						<input type="text" name="hasBrandAssets" value="${escapeAttr(o.has_brand_assets || '')}">
+					</label>
+					<label>
+						<span>Brand Assets Link</span>
+						<input type="url" name="brandAssetsLink" value="${escapeAttr(o.brand_assets_link || '')}">
+					</label>
+					<label>
+						<span>Has Website Copy</span>
+						<input type="text" name="hasWebsiteCopy" value="${escapeAttr(o.has_website_copy || '')}">
+					</label>
+					<label>
+						<span>Website Copy Link</span>
+						<input type="url" name="websiteCopyLink" value="${escapeAttr(o.website_copy_link || '')}">
+					</label>
+					<label>
+						<span>Pinterest Moodboard URL</span>
+						<input type="url" name="pinterestMoodboardUrl" value="${escapeAttr(o.pinterest_moodboard_url || '')}">
+					</label>
+					<label>
+						<span>Inspiration Websites (one per line)</span>
+						<textarea name="inspirationWebsites" rows="4" placeholder="https://example1.com&#10;https://example2.com">${Array.isArray(o.inspiration_websites) ? o.inspiration_websites.join('\n') : ''}</textarea>
+					</label>
+				</div>
+			</div>
+			
+			<!-- Step 6: Website Structure -->
+			<div style="border-bottom: 1px solid var(--border); padding-bottom: 20px;">
+				<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 6: Website Structure</h4>
+				<div style="display: grid; gap: 16px;">
+					<label>
+						<span>Needed Pages</span>
+						<div class="checkbox-group">
+							${neededPagesOptions.map(page => {
+								const checked = Array.isArray(o.needed_pages) && o.needed_pages.includes(page);
+								return `<label class="checkbox-label">
+									<input type="checkbox" name="neededPages" value="${escapeAttr(page)}" ${checked ? 'checked' : ''}>
+									<span>${escapeHtml(page)}</span>
+								</label>`;
+							}).join('')}
+						</div>
+					</label>
+					<label>
+						<span>Has Sitemap</span>
+						<div class="radio-group">
+							<label class="radio-label"><input type="radio" name="hasSitemap" value="true" ${o.has_sitemap ? 'checked' : ''}><span>Yes</span></label>
+							<label class="radio-label"><input type="radio" name="hasSitemap" value="false" ${!o.has_sitemap ? 'checked' : ''}><span>No</span></label>
+						</div>
+					</label>
+					<label>
+						<span>Sitemap URL</span>
+						<input type="url" name="sitemapUrl" value="${escapeAttr(o.sitemap_url || '')}">
+					</label>
+					<label>
+						<span>Blog Categories</span>
+						<input type="text" name="blogCategories" value="${escapeAttr(o.blog_categories || '')}">
+					</label>
+					<label>
+						<span>Needs Multi-Language</span>
+						<div class="radio-group">
+							<label class="radio-label"><input type="radio" name="needsMultiLanguage" value="true" ${o.needs_multi_language ? 'checked' : ''}><span>Yes</span></label>
+							<label class="radio-label"><input type="radio" name="needsMultiLanguage" value="false" ${!o.needs_multi_language ? 'checked' : ''}><span>No</span></label>
+						</div>
+					</label>
+					<label>
+						<span>Property Categories</span>
+						<input type="text" name="propertyCategories" value="${escapeAttr(o.property_categories || '')}">
+					</label>
+					<label>
+						<span>Other Pages</span>
+						<input type="text" name="otherPages" value="${escapeAttr(o.other_pages || '')}">
+					</label>
+				</div>
+			</div>
+			
+			<!-- Step 7: Final Details -->
+			<div style="border-bottom: 1px solid var(--border); padding-bottom: 20px;">
+				<h4 style="margin: 0 0 16px 0; font-size: 1.1rem; color: var(--primary);">Step 7: Final Details</h4>
+				<div style="display: grid; gap: 16px;">
+					<label>
+						<span>Preferred Languages</span>
+						<div class="checkbox-group">
+							${preferredLanguagesOptions.map(lang => {
+								const checked = Array.isArray(o.preferred_languages) && o.preferred_languages.includes(lang);
+								return `<label class="checkbox-label">
+									<input type="checkbox" name="preferredLanguages" value="${escapeAttr(lang)}" ${checked ? 'checked' : ''}>
+									<span>${escapeHtml(lang)}</span>
+								</label>`;
+							}).join('')}
+						</div>
+					</label>
+					<label>
+						<span>Additional Notes</span>
+						<textarea name="additionalNotes" rows="4">${escapeHtml(o.additional_notes || '')}</textarea>
+					</label>
+				</div>
+			</div>
+			
+			<div class="form-actions" style="margin-top: 24px;">
+				<button type="button" class="btn" id="cancelEditBtn">Cancel</button>
+				<button type="submit" class="btn primary">Save Changes</button>
+			</div>
+		</form>
+	`;
+}
+
+function renderAdminFields(project) {
+	return `
+		<form id="adminFieldsForm" class="form-fields" style="display: grid; gap: 24px;">
+			<div class="grid-2">
+				<label>
+					<span>Hourly Rate</span>
+					<input type="number" name="hourlyRate" value="${project.hourlyRate || ''}" step="0.01" placeholder="0.00">
+				</label>
+				<label>
+					<span>Estimated Hours</span>
+					<input type="number" name="estimatedHours" value="${project.estimatedHours || ''}" placeholder="0">
+				</label>
+			</div>
+			
+			<div class="grid-2">
+				<label>
+					<span>Project Start Date</span>
+					<input type="date" name="startDate" value="${project.startDate || ''}">
+				</label>
+				<label>
+					<span>Project End Date / Deadline</span>
+					<input type="date" name="endDate" value="${project.endDate || ''}">
+				</label>
+			</div>
+			
+			<div class="grid-2">
+				<label>
+					<span>Tool Costs Budget</span>
+					<input type="number" name="toolCostsBudget" value="${project.toolCostsBudget || ''}" step="0.01" placeholder="0.00">
+				</label>
+				<label>
+					<span>Outsourcing Budget</span>
+					<input type="number" name="outsourcingBudget" value="${project.outsourcingBudget || ''}" step="0.01" placeholder="0.00">
+				</label>
+			</div>
+			
+			<label>
+				<span>Payment Terms</span>
+				<textarea name="paymentTerms" rows="3" placeholder="e.g., 50% upfront, 50% on completion">${escapeHtml(project.paymentTerms || '')}</textarea>
+			</label>
+			
+			<label>
+				<span>Project Brief / Notes</span>
+				<textarea name="projectBrief" rows="4" placeholder="Additional project details, requirements, or notes...">${escapeHtml(project.projectBrief || '')}</textarea>
+			</label>
+			
+			<div class="form-actions">
+				<button type="submit" class="btn primary">Save Project Details</button>
+			</div>
+		</form>
+	`;
+}
+
+function setupDetailsListeners(project, onboarding, isDraft) {
+	// Edit customer info button
+	const editBtn = document.getElementById('editCustomerInfoBtn');
+	const displayDiv = document.getElementById('customerInfoDisplay');
+	const editDiv = document.getElementById('customerInfoEdit');
+	
+	if (editBtn && displayDiv && editDiv) {
+		editBtn.addEventListener('click', () => {
+			const isEditing = editDiv.style.display !== 'none';
+			if (isEditing) {
+				editDiv.style.display = 'none';
+				displayDiv.style.display = 'block';
+				editBtn.textContent = 'Edit';
+			} else {
+				displayDiv.style.display = 'none';
+				editDiv.style.display = 'block';
+				editBtn.textContent = 'Cancel';
+			}
+		});
+	}
+	
+	// Cancel edit button
+	const cancelBtn = document.getElementById('cancelEditBtn');
+	if (cancelBtn && displayDiv && editDiv) {
+		cancelBtn.addEventListener('click', () => {
+			editDiv.style.display = 'none';
+			displayDiv.style.display = 'block';
+			editBtn.textContent = 'Edit';
+		});
+	}
+	
+	// Save customer info form
+	const customerForm = document.getElementById('customerInfoEditForm');
+	if (customerForm) {
+		customerForm.addEventListener('submit', async (e) => {
+			e.preventDefault();
+			const formData = new FormData(customerForm);
+			
+			// Collect all fields from the edit form
+			const updates = {
+				// Step 1: Basic Info
+				full_name: formData.get('fullName') || null,
+				contact_email: formData.get('email') || null,
+				company_name: formData.get('companyName') || null,
+				role: formData.get('role') || null,
+				current_website_url: formData.get('currentWebsiteUrl') || null,
+				
+				// Step 2: Project Type & Services
+				website_type: formData.get('websiteType') || null,
+				services_interested: formData.getAll('servicesInterested'),
+				needs_branding: formData.get('needsBranding') === 'true',
+				needs_migration: formData.get('needsMigration') === 'true',
+				migration_from_platform: formData.get('migrationFromPlatform') || null,
+				other_services: formData.get('otherServices') || null,
+				
+				// Step 3: Business Details
+				business_description: formData.get('businessDescription') || null,
+				main_goals: formData.get('mainGoals') || null,
+				what_makes_stand_out: formData.get('whatMakesStandOut') || null,
+				target_customer: formData.get('targetCustomer') || null,
+				
+				// Step 4: Budget, Timeline & Readiness
+				expected_budget: formData.get('expectedBudget') || null,
+				needs_help_with: formData.getAll('needsHelpWith'),
+				ideal_launch_date: formData.get('idealLaunchDate') || null,
+				preferred_communication: formData.get('preferredCommunication') || null,
+				
+				// Step 5: Creative Direction
+				style_words: formData.get('styleWords') || null,
+				has_brand_assets: formData.get('hasBrandAssets') || null,
+				brand_assets_link: formData.get('brandAssetsLink') || null,
+				has_website_copy: formData.get('hasWebsiteCopy') || null,
+				website_copy_link: formData.get('websiteCopyLink') || null,
+				pinterest_moodboard_url: formData.get('pinterestMoodboardUrl') || null,
+				inspiration_websites: formData.get('inspirationWebsites') ? formData.get('inspirationWebsites').split('\n').filter(url => url.trim()) : [],
+				
+				// Step 6: Website Structure
+				needed_pages: formData.getAll('neededPages'),
+				has_sitemap: formData.get('hasSitemap') === 'true',
+				sitemap_url: formData.get('sitemapUrl') || null,
+				blog_categories: formData.get('blogCategories') || null,
+				needs_multi_language: formData.get('needsMultiLanguage') === 'true',
+				property_categories: formData.get('propertyCategories') || null,
+				other_pages: formData.get('otherPages') || null,
+				
+				// Step 7: Final Details
+				preferred_languages: formData.getAll('preferredLanguages'),
+				additional_notes: formData.get('additionalNotes') || null
+			};
+			
+			console.log('Saving customer info updates:', updates);
+			
+			try {
+				await saveClientOnboarding(project.id, updates);
+				alert('Customer information updated successfully!');
+				location.reload();
+			} catch (error) {
+				console.error('Error updating customer info:', error);
+				alert(`Failed to update: ${error.message}`);
+			}
+		});
+	}
+	
+	// Save admin fields form
+	const adminForm = document.getElementById('adminFieldsForm');
+	if (adminForm) {
+		adminForm.addEventListener('submit', async (e) => {
+			e.preventDefault();
+			const formData = new FormData(adminForm);
+			
+			const updates = {
+				hourlyRate: formData.get('hourlyRate') ? Number(formData.get('hourlyRate')) : null,
+				estimatedHours: formData.get('estimatedHours') ? Number(formData.get('estimatedHours')) : null,
+				startDate: formData.get('startDate') || null,
+				endDate: formData.get('endDate') || null,
+				toolCostsBudget: formData.get('toolCostsBudget') ? Number(formData.get('toolCostsBudget')) : null,
+				outsourcingBudget: formData.get('outsourcingBudget') ? Number(formData.get('outsourcingBudget')) : null,
+				paymentTerms: formData.get('paymentTerms') || null,
+				projectBrief: formData.get('projectBrief') || null
+			};
+			
+			try {
+				await updateProject(project.id, updates);
+				alert('Project details saved successfully!');
+				location.reload();
+			} catch (error) {
+				console.error('Error updating project:', error);
+				alert(`Failed to save: ${error.message}`);
+			}
+		});
+	}
+	
+	// Start Project button
+	const startBtn = document.getElementById('startProjectBtn');
+	if (startBtn && isDraft) {
+		startBtn.addEventListener('click', async () => {
+			if (!confirm('Are you sure you want to start this project? This will change the status to "Active" and make it available in the project workflow.')) {
+				return;
+			}
+			
+			try {
+				startBtn.disabled = true;
+				startBtn.textContent = 'Starting...';
+				
+				// Update project status to active and set started_at timestamp
+				await updateProject(project.id, {
+					projectStatus: 'active',
+					startedAt: new Date().toISOString()
+				});
+				
+				alert('Project started successfully!');
+				location.reload();
+			} catch (error) {
+				console.error('Error starting project:', error);
+				alert(`Failed to start project: ${error.message}`);
+				startBtn.disabled = false;
+				startBtn.textContent = '🚀 Start Project';
+			}
+		});
+	}
+	
+	// Delete Project button
+	const deleteBtn = document.getElementById('deleteProjectBtn');
+	if (deleteBtn) {
+		deleteBtn.addEventListener('click', async () => {
+			const projectName = project.companyName || project.projectScope || 'this project';
+			if (!confirm(`Are you sure you want to delete "${projectName}"? This action cannot be undone and will delete all associated data (tasks, assets, onboarding data, etc.).`)) {
+				return;
+			}
+			
+			// Double confirmation for safety
+			if (!confirm('This is your final warning. Are you absolutely sure you want to delete this project?')) {
+				return;
+			}
+			
+			try {
+				deleteBtn.disabled = true;
+				deleteBtn.textContent = 'Deleting...';
+				
+				await deleteProject(project.id);
+				
+				alert('Project deleted successfully!');
+				// Clear current project selection and redirect to overview
+				setCurrentProjectId(null);
+				await renderProjectOptions();
+				window.location.hash = '#/overview';
+				location.reload();
+			} catch (error) {
+				console.error('Error deleting project:', error);
+				alert(`Failed to delete project: ${error.message}`);
+				deleteBtn.disabled = false;
+				deleteBtn.textContent = '🗑️ Delete Project';
+			}
+		});
+	}
+}
+
+// Public Onboarding Form (FitCheck) - No authentication required
+async function renderPublicOnboarding(project) {
+	// Get token and submitted status from hash query params
+	// Hash format: #/fitcheck?token=xxx&submitted=true
+	const hash = window.location.hash || '';
+	const hashMatch = hash.match(/\?(.+)$/);
+	const urlParams = hashMatch ? new URLSearchParams(hashMatch[1]) : new URLSearchParams();
+	const token = urlParams.get('token');
+	const submitted = urlParams.get('submitted') === 'true';
+	
+	console.log('renderPublicOnboarding called with:', { hash, token, submitted, project });
+	
+	let existingProject = null;
+	if (token) {
+		existingProject = await getProjectByToken(token);
+		console.log('Found existing project:', existingProject?.id);
+	}
+	
+	// Check if form was already submitted (via URL param or project status)
+	if (submitted || (existingProject && existingProject.onboardingCompletedAt)) {
+		console.log('Showing thank you page');
+		appRoot.innerHTML = `
+			<section class="panel section">
+				<div class="onboarding-form-container">
+					<div class="onboarding-form-header">
+						<h2>Thank You!</h2>
+						<p class="form-step-description">Your FitCheck form has been submitted successfully.</p>
+					</div>
+					<div class="form-completion-message" style="text-align: center; padding: 40px 20px;">
+						<div style="font-size: 48px; margin-bottom: 20px;">✅</div>
+						<h3 style="margin: 0 0 16px 0;">We've received your information</h3>
+						<p style="color: var(--text-secondary); margin: 0 0 24px 0; max-width: 600px; margin-left: auto; margin-right: auto;">
+							Our team will review your submission and get back to you within 24-48 hours. 
+							You'll receive a confirmation email shortly with next steps.
+						</p>
+						${existingProject ? `
+							<p style="color: var(--text-secondary); font-size: 0.9rem; margin-top: 24px;">
+								Project Reference: ${escapeHtml(existingProject.id.substring(0, 8))}...
+							</p>
+						` : ''}
+					</div>
+				</div>
+			</section>
+		`;
+		return;
+	}
+	
+	// Initialize form state
+	const formState = {
+		currentStep: 1,
+		data: existingProject ? (await getClientOnboarding(existingProject.id)) || {} : {}
+	};
+	
+	// If project exists but no onboarding data, initialize empty
+	if (!formState.data || Object.keys(formState.data).length === 0) {
+		formState.data = {
+			fullName: '',
+			email: '',
+			companyName: '',
+			role: '',
+			currentWebsiteUrl: '',
+			servicesInterested: [],
+			websiteType: '',
+			needsBranding: false,
+			needsMigration: false,
+			migrationFromPlatform: '',
+			otherServices: '',
+			businessDescription: '',
+			mainGoals: '',
+			whatMakesStandOut: '',
+			targetCustomer: '',
+			expectedBudget: '',
+			needsHelpWith: [],
+			idealLaunchDate: '',
+			preferredCommunication: '',
+			styleWords: '',
+			hasBrandAssets: '',
+			brandAssetsLink: '',
+			hasWebsiteCopy: '',
+			websiteCopyLink: '',
+			inspirationWebsites: [],
+			pinterestMoodboardUrl: '',
+			neededPages: [],
+			hasSitemap: false,
+			sitemapUrl: '',
+			blogCategories: '',
+			needsMultiLanguage: false,
+			propertyCategories: '',
+			otherPages: '',
+			preferredLanguages: [],
+			additionalInfo: ''
+		};
+	}
+	
+	// Render the public form with intro
+	renderPublicForm(formState, existingProject);
+	
+	// Helper function to render form step HTML (reused from renderOnboarding)
+	function renderFormStepHTML(step, data) {
+		// This will be populated with the same logic from renderOnboarding's renderForm()
+		// For now, we'll inline a simplified version
+		// TODO: Extract to shared function for better code reuse
+		return renderOnboardingFormStep(step, data);
+	}
+	
+	function renderPublicForm(state, project) {
+		const totalSteps = 7;
+		const progress = (state.currentStep / totalSteps) * 100;
+		
+		appRoot.innerHTML = `
+			<section class="panel section">
+				<div class="onboarding-form-container">
+					<div class="onboarding-form-header">
+						<h2>FitCheck Form</h2>
+						<p class="form-step-description">Let's get to know your project and see if we're a good fit!</p>
+					</div>
+					
+					${state.currentStep === 1 ? `
+						<div class="form-intro-section" style="margin-bottom: 32px; padding: 24px; background: var(--elev); border-radius: 12px;">
+							<h3 style="margin: 0 0 16px 0;">Welcome to FitCheck</h3>
+							<p style="margin: 0 0 20px 0; color: var(--text-secondary);">
+								This form helps us understand your project needs and ensures we can provide the best service. 
+								The process takes about 10-15 minutes to complete.
+							</p>
+							<div style="margin-bottom: 20px;">
+								<h4 style="margin: 0 0 12px 0; font-size: 1rem;">What to expect:</h4>
+								<ul style="margin: 0; padding-left: 20px; color: var(--text-secondary);">
+									<li>7 simple steps covering your project details</li>
+									<li>You can save and come back later</li>
+									<li>We'll review your submission and get back to you within 24-48 hours</li>
+								</ul>
+							</div>
+							${project ? `
+								<div class="form-notice" style="margin-top: 16px; padding: 12px; background: var(--panel); border-radius: 8px;">
+									<p style="margin: 0; font-size: 0.9rem; color: var(--text-secondary);">
+										📝 You're continuing a previous submission. Your progress has been saved.
+									</p>
+								</div>
+							` : ''}
+						</div>
+					` : ''}
+					
+					<div class="form-progress">
+						<div class="progress-bar">
+							<div class="progress-fill" style="width: ${progress}%"></div>
+						</div>
+						<div class="progress-text">Step ${state.currentStep} of ${totalSteps}</div>
+					</div>
+					
+					<form id="publicOnboardingForm" class="onboarding-form">
+						${renderOnboardingFormStep(state.currentStep, state.data)}
+					</form>
+					
+					<div class="form-actions">
+						${state.currentStep > 1 ? `<button class="btn" id="prevBtn">Previous</button>` : '<div></div>'}
+						${state.currentStep < totalSteps ? 
+							`<button class="btn primary" id="nextBtn">Next</button>` : 
+							`<button class="btn primary" id="submitBtn">Submit FitCheck</button>`
+						}
+					</div>
+				</div>
+			</section>
+		`;
+		
+		// Setup form listeners
+		setupPublicFormListeners(state, project);
+	}
+	
+	// Extract form step rendering to shared function
+	function renderOnboardingFormStep(step, d) {
+		let stepContent = '';
+		
+		// Step 1: Basic Info
+		if (step === 1) {
+			stepContent = `
+				<div class="form-step" data-step="1">
+					<h4>Basic Info</h4>
+					<p class="form-step-description">Identify who is filling the form + contact details</p>
+					<div class="form-fields">
+						<label>
+							<span>Full name <span class="required">*</span></span>
+							<input type="text" name="fullName" value="${escapeAttr(d.fullName || '')}" required>
+						</label>
+						<label>
+							<span>Email <span class="required">*</span></span>
+							<input type="email" name="email" value="${escapeAttr(d.email || '')}" required>
+						</label>
+						<label>
+							<span>Company name</span>
+							<input type="text" name="companyName" value="${escapeAttr(d.companyName || '')}">
+						</label>
+						<label>
+							<span>Role</span>
+							<select name="role">
+								<option value="">-- Select --</option>
+								<option value="CEO" ${d.role === 'CEO' ? 'selected' : ''}>CEO</option>
+								<option value="Founder" ${d.role === 'Founder' ? 'selected' : ''}>Founder</option>
+								<option value="Marketing Lead" ${d.role === 'Marketing Lead' ? 'selected' : ''}>Marketing Lead</option>
+								<option value="Designer" ${d.role === 'Designer' ? 'selected' : ''}>Designer</option>
+								<option value="Other" ${d.role === 'Other' ? 'selected' : ''}>Other</option>
+							</select>
+						</label>
+						<label>
+							<span>Current website URL (optional)</span>
+							<input type="url" name="currentWebsiteUrl" value="${escapeAttr(d.currentWebsiteUrl || '')}" placeholder="https://example.com">
+						</label>
+					</div>
+				</div>
+			`;
+		}
+		// Step 2: Project Type & Services
+		else if (step === 2) {
+			const services = ['Branding / Rebranding', 'Website design', 'Website development', 'Full website design + development', 'Other'];
+			const websiteTypes = ['Service website', 'E-commerce', 'SaaS/Product site', 'Portfolio', 'Blog/Content site', 'Real estate listing platform', 'Other'];
+			const hasBranding = (d.servicesInterested || []).includes('Branding / Rebranding');
+			const hasOther = (d.servicesInterested || []).includes('Other');
+			const hasMigration = d.needsMigration;
+			
+			stepContent = `
+				<div class="form-step" data-step="2">
+					<h4>Project Type & Services Needed</h4>
+					<p class="form-step-description">Understand what they want and at what level</p>
+					<div class="form-fields">
+						<label>
+							<span>What services are you interested in? <span class="required">*</span></span>
+							<div class="checkbox-group">
+								${services.map(s => `
+									<label class="checkbox-label">
+										<input type="checkbox" name="servicesInterested" value="${escapeAttr(s)}" ${(d.servicesInterested || []).includes(s) ? 'checked' : ''}>
+										<span>${escapeHtml(s)}</span>
+									</label>
+								`).join('')}
+							</div>
+							<input type="text" name="otherServices" value="${escapeAttr(d.otherServices || '')}" placeholder="Please specify" style="margin-top: 8px; display: ${hasOther ? 'block' : 'none'};">
+						</label>
+						<label>
+							<span>What type of website are you building? <span class="required">*</span></span>
+							<select name="websiteType" required>
+								<option value="">-- Select --</option>
+								${websiteTypes.map(t => `<option value="${escapeAttr(t)}" ${d.websiteType === t ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('')}
+							</select>
+						</label>
+						${hasBranding ? `
+							<label>
+								<span>Do you need branding?</span>
+								<div class="radio-group">
+									<label class="radio-label"><input type="radio" name="needsBranding" value="true" ${d.needsBranding ? 'checked' : ''}><span>Yes</span></label>
+									<label class="radio-label"><input type="radio" name="needsBranding" value="false" ${!d.needsBranding ? 'checked' : ''}><span>No</span></label>
+								</div>
+							</label>
+						` : ''}
+						${hasMigration ? `
+							<label>
+								<span>From which platform?</span>
+								<input type="text" name="migrationFromPlatform" value="${escapeAttr(d.migrationFromPlatform || '')}" placeholder="e.g., WordPress, Shopify, Wix">
+							</label>
+						` : ''}
+					</div>
+				</div>
+			`;
+		}
+		// Step 3: Business Details
+		else if (step === 3) {
+			stepContent = `
+				<div class="form-step" data-step="3">
+					<h4>Business Details & Strategy Context</h4>
+					<p class="form-step-description">Understand the business so design/content can be aligned</p>
+					<div class="form-fields">
+						<label>
+							<span>What does your business do? <span class="required">*</span></span>
+							<textarea name="businessDescription" rows="4" required>${escapeHtml(d.businessDescription || '')}</textarea>
+						</label>
+						<label>
+							<span>What are your main goals for this website? <span class="required">*</span></span>
+							<textarea name="mainGoals" rows="4" required>${escapeHtml(d.mainGoals || '')}</textarea>
+						</label>
+						<label>
+							<span>What makes you stand out? How should people perceive you? <span class="required">*</span></span>
+							<textarea name="whatMakesStandOut" rows="4" required>${escapeHtml(d.whatMakesStandOut || '')}</textarea>
+						</label>
+						<label>
+							<span>Who is your target customer? <span class="required">*</span></span>
+							<textarea name="targetCustomer" rows="4" required>${escapeHtml(d.targetCustomer || '')}</textarea>
+						</label>
+					</div>
+				</div>
+			`;
+		}
+		// Step 4: Budget, Timeline & Readiness
+		else if (step === 4) {
+			const budgetOptions = [
+				{ value: 'A', label: 'Under €3,000' },
+				{ value: 'B', label: '€3,000 - €6,000' },
+				{ value: 'C', label: '€6,000 - €12,000' },
+				{ value: 'D', label: '€12,000 - €25,000' },
+				{ value: 'E', label: '€25,000+' }
+			];
+			const helpOptions = ['Domain & Hosting', 'Copywriting', 'Branding/Visual Identity', 'Images/Media', 'Email Marketing setup', 'Booking or Calendars', 'Payment integrations', 'CRM (HubSpot)', 'Quiz/forms'];
+			const lowBudget = ['A', 'B'].includes(d.expectedBudget);
+			const isServiceWebsite = d.websiteType === 'Service website';
+			
+			stepContent = `
+				<div class="form-step" data-step="4">
+					<h4>Budget, Timeline & Readiness</h4>
+					<p class="form-step-description">Qualify if they are a fit and how ready they are</p>
+					<div class="form-fields">
+						<label>
+							<span>Expected budget <span class="required">*</span></span>
+							<div class="radio-group">
+								${budgetOptions.map(opt => `
+									<label class="radio-label">
+										<input type="radio" name="expectedBudget" value="${opt.value}" ${d.expectedBudget === opt.value ? 'checked' : ''} required>
+										<span>${escapeHtml(opt.label)}</span>
+									</label>
+								`).join('')}
+							</div>
+							${lowBudget && isServiceWebsite ? `
+								<div class="form-notice" style="margin-top: 12px; padding: 12px; background: var(--elev); border-radius: 8px;">
+									<p class="muted">💡 For smaller budgets, consider using our template service or consultation package.</p>
+								</div>
+							` : ''}
+						</label>
+						<label>
+							<span>Do you need help with any of these?</span>
+							<div class="checkbox-group">
+								${helpOptions.map(opt => `
+									<label class="checkbox-label">
+										<input type="checkbox" name="needsHelpWith" value="${escapeAttr(opt)}" ${(d.needsHelpWith || []).includes(opt) ? 'checked' : ''}>
+										<span>${escapeHtml(opt)}</span>
+									</label>
+								`).join('')}
+							</div>
+						</label>
+						<label>
+							<span>Ideal launch date</span>
+							<input type="date" name="idealLaunchDate" value="${d.idealLaunchDate || ''}">
+						</label>
+						<label>
+							<span>Preferred communication method <span class="required">*</span></span>
+							<select name="preferredCommunication" required>
+								<option value="">-- Select --</option>
+								<option value="Email" ${d.preferredCommunication === 'Email' ? 'selected' : ''}>Email</option>
+								<option value="WhatsApp" ${d.preferredCommunication === 'WhatsApp' ? 'selected' : ''}>WhatsApp</option>
+								<option value="Zoom" ${d.preferredCommunication === 'Zoom' ? 'selected' : ''}>Zoom</option>
+								<option value="Other" ${d.preferredCommunication === 'Other' ? 'selected' : ''}>Other</option>
+							</select>
+						</label>
+					</div>
+				</div>
+			`;
+		}
+		// Step 5: Creative Direction
+		else if (step === 5) {
+			const hasBrandAssets = d.hasBrandAssets === 'yes';
+			const copyFromDoc = d.hasWebsiteCopy === 'from_doc';
+			
+			stepContent = `
+				<div class="form-step" data-step="5">
+					<h4>Creative Direction & Inspiration</h4>
+					<p class="form-step-description">Collect references for the creative direction</p>
+					<div class="form-fields">
+						<label>
+							<span>Words that describe the style</span>
+							<input type="text" name="styleWords" value="${escapeAttr(d.styleWords || '')}" placeholder="e.g., modern, minimalist, bold, playful">
+						</label>
+						<label>
+							<span>Do you have existing brand assets?</span>
+							<select name="hasBrandAssets">
+								<option value="">-- Select --</option>
+								<option value="yes" ${d.hasBrandAssets === 'yes' ? 'selected' : ''}>Yes – upload link</option>
+								<option value="not_yet" ${d.hasBrandAssets === 'not_yet' ? 'selected' : ''}>Not yet</option>
+								<option value="waiting" ${d.hasBrandAssets === 'waiting' ? 'selected' : ''}>Waiting for it to be finalized</option>
+							</select>
+						</label>
+						${hasBrandAssets ? `
+							<label>
+								<span>Brand assets link</span>
+								<input type="url" name="brandAssetsLink" value="${escapeAttr(d.brandAssetsLink || '')}" placeholder="https://drive.google.com/...">
+							</label>
+						` : ''}
+						<label>
+							<span>Do you already have website copy?</span>
+							<select name="hasWebsiteCopy">
+								<option value="">-- Select --</option>
+								<option value="from_website" ${d.hasWebsiteCopy === 'from_website' ? 'selected' : ''}>Yes – use from current website</option>
+								<option value="from_doc" ${d.hasWebsiteCopy === 'from_doc' ? 'selected' : ''}>Yes – share Google doc</option>
+								<option value="not_yet" ${d.hasWebsiteCopy === 'not_yet' ? 'selected' : ''}>Not yet</option>
+							</select>
+						</label>
+						${copyFromDoc ? `
+							<label>
+								<span>Website copy link</span>
+								<input type="url" name="websiteCopyLink" value="${escapeAttr(d.websiteCopyLink || '')}" placeholder="https://docs.google.com/...">
+							</label>
+						` : ''}
+						<label>
+							<span>Link 2–3 websites you like</span>
+							<div id="inspirationWebsitesContainer">
+								${(d.inspirationWebsites || ['']).map((url, idx) => `
+									<div class="url-input-group" style="display: flex; gap: 8px; margin-bottom: 8px;">
+										<input type="url" name="inspirationWebsites" value="${escapeAttr(url)}" placeholder="https://example.com" style="flex: 1;">
+										${idx > 0 ? `<button type="button" class="btn-icon-small remove-url-btn" data-index="${idx}">×</button>` : ''}
+									</div>
+								`).join('')}
+								${(d.inspirationWebsites || []).length < 3 ? `
+									<button type="button" class="btn btn-sm" id="addInspirationUrlBtn" style="margin-top: 8px;">+ Add URL</button>
+								` : ''}
+							</div>
+						</label>
+						<label>
+							<span>Pinterest moodboard URL (optional)</span>
+							<input type="url" name="pinterestMoodboardUrl" value="${escapeAttr(d.pinterestMoodboardUrl || '')}" placeholder="https://pinterest.com/...">
+						</label>
+					</div>
+				</div>
+			`;
+		}
+		// Step 6: Website Structure
+		else if (step === 6) {
+			const pages = ['Home', 'About', 'Contact', 'Services', 'Blog', 'Pricing', 'Portfolio', 'Courses / Academy', 'Other'];
+			const hasBlog = (d.neededPages || []).includes('Blog');
+			const hasCourses = (d.neededPages || []).includes('Courses / Academy');
+			const hasOther = (d.neededPages || []).includes('Other');
+			const isRealEstate = d.websiteType === 'Real estate listing platform';
+			const manyPages = (d.neededPages || []).length > 10;
+			
+			stepContent = `
+				<div class="form-step" data-step="6">
+					<h4>Website Structure (Sitemap & Content)</h4>
+					<p class="form-step-description">Define the size of the project and structure</p>
+					<div class="form-fields">
+						<label>
+							<span>What pages do you need? <span class="required">*</span></span>
+							<div class="checkbox-group">
+								${pages.map(p => `
+									<label class="checkbox-label">
+										<input type="checkbox" name="neededPages" value="${escapeAttr(p)}" ${(d.neededPages || []).includes(p) ? 'checked' : ''}>
+										<span>${escapeHtml(p)}</span>
+									</label>
+								`).join('')}
+							</div>
+							<input type="text" name="otherPages" value="${escapeAttr(d.otherPages || '')}" placeholder="Please specify other pages" style="margin-top: 8px; display: ${hasOther ? 'block' : 'none'};">
+							${manyPages ? `
+								<div class="form-notice" style="margin-top: 12px; padding: 12px; background: var(--elev); border-radius: 8px;">
+									<p class="muted">📋 This qualifies as a larger project. We'll discuss scope in detail.</p>
+								</div>
+							` : ''}
+						</label>
+						${hasBlog ? `
+							<label>
+								<span>Do you have blog categories?</span>
+								<input type="text" name="blogCategories" value="${escapeAttr(d.blogCategories || '')}" placeholder="e.g., Design, Development, Marketing">
+							</label>
+						` : ''}
+						${hasCourses ? `
+							<label>
+								<span>Do you need multi-language support?</span>
+								<div class="radio-group">
+									<label class="radio-label"><input type="radio" name="needsMultiLanguage" value="true" ${d.needsMultiLanguage ? 'checked' : ''}><span>Yes</span></label>
+									<label class="radio-label"><input type="radio" name="needsMultiLanguage" value="false" ${!d.needsMultiLanguage ? 'checked' : ''}><span>No</span></label>
+								</div>
+							</label>
+						` : ''}
+						${isRealEstate ? `
+							<label>
+								<span>Property categories</span>
+								<input type="text" name="propertyCategories" value="${escapeAttr(d.propertyCategories || '')}" placeholder="e.g., Residential, Commercial, Land">
+							</label>
+						` : ''}
+						<label>
+							<span>Do you have a sitemap?</span>
+							<div class="radio-group">
+								<label class="radio-label"><input type="radio" name="hasSitemap" value="true" ${d.hasSitemap ? 'checked' : ''}><span>Yes</span></label>
+								<label class="radio-label"><input type="radio" name="hasSitemap" value="false" ${!d.hasSitemap ? 'checked' : ''}><span>No</span></label>
+							</div>
+						</label>
+						${d.hasSitemap ? `
+							<label>
+								<span>Sitemap URL or upload</span>
+								<input type="url" name="sitemapUrl" value="${escapeAttr(d.sitemapUrl || '')}" placeholder="https://example.com/sitemap.xml or file link">
+							</label>
+						` : ''}
+					</div>
+				</div>
+			`;
+		}
+		// Step 7: Final Details
+		else if (step === 7) {
+			const languages = ['English', 'Danish', 'German', 'French', 'Spanish', 'Other'];
+			
+			stepContent = `
+				<div class="form-step" data-step="7">
+					<h4>Final Details</h4>
+					<p class="form-step-description">Express preferences or add missing context</p>
+					<div class="form-fields">
+						<label>
+							<span>Preferred languages for website</span>
+							<div class="checkbox-group">
+								${languages.map(lang => `
+									<label class="checkbox-label">
+										<input type="checkbox" name="preferredLanguages" value="${escapeAttr(lang)}" ${(d.preferredLanguages || []).includes(lang) ? 'checked' : ''}>
+										<span>${escapeHtml(lang)}</span>
+									</label>
+								`).join('')}
+							</div>
+						</label>
+						<label>
+							<span>Anything else you'd like us to know? (optional)</span>
+							<textarea name="additionalNotes" rows="4">${escapeHtml(d.additionalNotes || '')}</textarea>
+						</label>
+						<div class="form-completion-message" style="margin-top: 24px; padding: 16px; background: var(--elev); border-radius: 8px; border-left: 4px solid var(--primary);">
+							<h5 style="margin: 0 0 8px 0;">What happens next?</h5>
+							<p class="muted" style="margin: 0;">
+								After you submit this form, we'll review your information and get back to you within 24-48 hours. 
+								We'll schedule a call to discuss your project in detail and provide a customized proposal.
+							</p>
+						</div>
+					</div>
+				</div>
+			`;
+		}
+		
+		return stepContent;
+	}
+	
+	function setupPublicFormListeners(state, project) {
+		// Next button
+		const nextBtn = document.getElementById('nextBtn');
+		if (nextBtn) {
+			nextBtn.addEventListener('click', () => {
+				if (validatePublicStep(state.currentStep)) {
+					savePublicStepData(state);
+					state.currentStep++;
+					renderPublicForm(state, project);
+				}
+			});
+		}
+		
+		// Previous button
+		const prevBtn = document.getElementById('prevBtn');
+		if (prevBtn) {
+			prevBtn.addEventListener('click', () => {
+				state.currentStep--;
+				renderPublicForm(state, project);
+			});
+		}
+		
+		// Submit button
+		const submitBtn = document.getElementById('submitBtn');
+		if (submitBtn) {
+			submitBtn.addEventListener('click', async (e) => {
+				e.preventDefault();
+				if (validatePublicStep(state.currentStep)) {
+					savePublicStepData(state);
+					await submitPublicForm(state, project);
+				}
+			});
+		}
+		
+		// Dynamic handlers for conditional fields
+		setupPublicDynamicHandlers(state, project);
+	}
+	
+	function setupPublicDynamicHandlers(state, project) {
+		// Services checkbox - show/hide other services
+		document.querySelectorAll('input[name="servicesInterested"]').forEach(cb => {
+			cb.addEventListener('change', () => {
+				// Save current form data before re-rendering
+				savePublicStepData(state);
+				
+				const checked = Array.from(document.querySelectorAll('input[name="servicesInterested"]:checked')).map(c => c.value);
+				state.data.servicesInterested = checked;
+				
+				// Show/hide "Other" input
+				const otherInput = document.querySelector('input[name="otherServices"]');
+				if (otherInput) {
+					otherInput.style.display = checked.includes('Other') ? 'block' : 'none';
+				}
+				
+				// Check for migration
+				state.data.needsMigration = checked.some(s => s.toLowerCase().includes('migration'));
+				
+				// Re-render to show conditional fields
+				renderPublicForm(state, project);
+			});
+		});
+		
+		// Brand assets dropdown
+		const brandAssetsSelect = document.querySelector('select[name="hasBrandAssets"]');
+		if (brandAssetsSelect) {
+			brandAssetsSelect.addEventListener('change', () => {
+				// Save current form data before re-rendering
+				savePublicStepData(state);
+				
+				state.data.hasBrandAssets = brandAssetsSelect.value;
+				renderPublicForm(state, project);
+			});
+		}
+		
+		// Website copy dropdown
+		const copySelect = document.querySelector('select[name="hasWebsiteCopy"]');
+		if (copySelect) {
+			copySelect.addEventListener('change', () => {
+				// Save current form data before re-rendering
+				savePublicStepData(state);
+				
+				state.data.hasWebsiteCopy = copySelect.value;
+				renderPublicForm(state, project);
+			});
+		}
+		
+		// Add inspiration URL
+		const addUrlBtn = document.getElementById('addInspirationUrlBtn');
+		if (addUrlBtn) {
+			addUrlBtn.addEventListener('click', () => {
+				// Save current form data before re-rendering
+				savePublicStepData(state);
+				
+				if ((state.data.inspirationWebsites || []).length < 3) {
+					if (!state.data.inspirationWebsites) state.data.inspirationWebsites = [''];
+					state.data.inspirationWebsites.push('');
+					renderPublicForm(state, project);
+				}
+			});
+		}
+		
+		// Remove URL buttons
+		document.querySelectorAll('.remove-url-btn').forEach(btn => {
+			btn.addEventListener('click', (e) => {
+				// Save current form data before re-rendering
+				savePublicStepData(state);
+				
+				const index = parseInt(e.target.dataset.index || e.target.closest('.remove-url-btn')?.dataset.index || '0');
+				if (!isNaN(index) && index > 0 && state.data.inspirationWebsites) {
+					state.data.inspirationWebsites.splice(index, 1);
+					renderPublicForm(state, project);
+				}
+			});
+		});
+		
+		// Sitemap radio
+		document.querySelectorAll('input[name="hasSitemap"]').forEach(radio => {
+			radio.addEventListener('change', () => {
+				// Save current form data before re-rendering
+				savePublicStepData(state);
+				
+				state.data.hasSitemap = radio.value === 'true';
+				renderPublicForm(state, project);
+			});
+		});
+		
+		// Needed pages checkbox
+		document.querySelectorAll('input[name="neededPages"]').forEach(cb => {
+			cb.addEventListener('change', () => {
+				// Save current form data before re-rendering
+				savePublicStepData(state);
+				
+				const checked = Array.from(document.querySelectorAll('input[name="neededPages"]:checked')).map(c => c.value);
+				state.data.neededPages = checked;
+				
+				// Show/hide "Other" input
+				const otherInput = document.querySelector('input[name="otherPages"]');
+				if (otherInput) {
+					otherInput.style.display = checked.includes('Other') ? 'block' : 'none';
+				}
+				
+				// Re-render to show conditional fields
+				renderPublicForm(state, project);
+			});
+		});
+	}
+	
+	function validatePublicStep(step) {
+		const stepElement = document.querySelector(`[data-step="${step}"]`);
+		if (!stepElement) return true;
+		
+		const requiredFields = stepElement.querySelectorAll('[required]');
+		let isValid = true;
+		
+		requiredFields.forEach(field => {
+			if (!field.value.trim()) {
+				isValid = false;
+				field.style.borderColor = 'var(--danger)';
+			} else {
+				field.style.borderColor = '';
+			}
+		});
+		
+		return isValid;
+	}
+	
+	function savePublicStepData(state) {
+		const form = document.getElementById('publicOnboardingForm');
+		if (!form) {
+			console.warn('Form not found when trying to save step data');
+			return;
+		}
+		
+		const formData = new FormData(form);
+		const d = state.data;
+		
+		console.log('Saving step data from form. Form found:', !!form);
+		console.log('Form inputs count:', form.querySelectorAll('input, select, textarea').length);
+		console.log('Current step:', state.currentStep);
+		
+		// IMPORTANT: Read ALL fields from the form, not just current step
+		// This ensures we capture data from all steps, even if they're not visible
+		// Use FormData.get() first, then fallback to querySelector for hidden fields
+		
+		// Step 1: Basic Info
+		d.fullName = formData.get('fullName') || form.querySelector('[name="fullName"]')?.value || d.fullName || '';
+		d.email = formData.get('email') || form.querySelector('[name="email"]')?.value || d.email || '';
+		d.companyName = formData.get('companyName') || form.querySelector('[name="companyName"]')?.value || d.companyName || '';
+		d.role = formData.get('role') || form.querySelector('[name="role"]')?.value || d.role || '';
+		d.currentWebsiteUrl = formData.get('currentWebsiteUrl') || form.querySelector('[name="currentWebsiteUrl"]')?.value || d.currentWebsiteUrl || '';
+		
+		// Step 2: Project Type & Services
+		const servicesInterestedCheckboxes = form.querySelectorAll('[name="servicesInterested"]:checked');
+		if (servicesInterestedCheckboxes.length > 0) {
+			d.servicesInterested = Array.from(servicesInterestedCheckboxes).map(cb => cb.value);
+		} else if (formData.getAll('servicesInterested').length > 0) {
+			d.servicesInterested = formData.getAll('servicesInterested');
+		} else {
+			// Don't overwrite if no checkboxes found - preserve existing data
+		}
+		
+		d.websiteType = formData.get('websiteType') || form.querySelector('[name="websiteType"]')?.value || d.websiteType || '';
+		
+		const needsBrandingRadio = form.querySelector('[name="needsBranding"]:checked');
+		if (needsBrandingRadio) {
+			d.needsBranding = needsBrandingRadio.value === 'true';
+		}
+		
+		const needsMigrationCheckbox = form.querySelector('[name="needsMigration"]:checked');
+		if (needsMigrationCheckbox) {
+			d.needsMigration = needsMigrationCheckbox.value === 'true';
+		}
+		
+		d.migrationFromPlatform = formData.get('migrationFromPlatform') || form.querySelector('[name="migrationFromPlatform"]')?.value || d.migrationFromPlatform || '';
+		d.otherServices = formData.get('otherServices') || form.querySelector('[name="otherServices"]')?.value || d.otherServices || '';
+		
+		// Step 3: Business Details
+		d.businessDescription = formData.get('businessDescription') || form.querySelector('[name="businessDescription"]')?.value || d.businessDescription || '';
+		d.mainGoals = formData.get('mainGoals') || form.querySelector('[name="mainGoals"]')?.value || d.mainGoals || '';
+		d.whatMakesStandOut = formData.get('whatMakesStandOut') || form.querySelector('[name="whatMakesStandOut"]')?.value || d.whatMakesStandOut || '';
+		d.targetCustomer = formData.get('targetCustomer') || form.querySelector('[name="targetCustomer"]')?.value || d.targetCustomer || '';
+		
+		// Step 4: Budget, Timeline & Readiness
+		d.expectedBudget = formData.get('expectedBudget') || form.querySelector('[name="expectedBudget"]')?.value || d.expectedBudget || '';
+		
+		const needsHelpWithCheckboxes = form.querySelectorAll('[name="needsHelpWith"]:checked');
+		if (needsHelpWithCheckboxes.length > 0) {
+			d.needsHelpWith = Array.from(needsHelpWithCheckboxes).map(cb => cb.value);
+		} else if (formData.getAll('needsHelpWith').length > 0) {
+			d.needsHelpWith = formData.getAll('needsHelpWith');
+		}
+		
+		d.idealLaunchDate = formData.get('idealLaunchDate') || form.querySelector('[name="idealLaunchDate"]')?.value || d.idealLaunchDate || '';
+		d.preferredCommunication = formData.get('preferredCommunication') || form.querySelector('[name="preferredCommunication"]')?.value || d.preferredCommunication || '';
+		
+		// Step 5: Creative Direction
+		d.styleWords = formData.get('styleWords') || form.querySelector('[name="styleWords"]')?.value || d.styleWords || '';
+		d.hasBrandAssets = formData.get('hasBrandAssets') || form.querySelector('[name="hasBrandAssets"]')?.value || d.hasBrandAssets || '';
+		d.brandAssetsLink = formData.get('brandAssetsLink') || form.querySelector('[name="brandAssetsLink"]')?.value || d.brandAssetsLink || '';
+		d.hasWebsiteCopy = formData.get('hasWebsiteCopy') || form.querySelector('[name="hasWebsiteCopy"]')?.value || d.hasWebsiteCopy || '';
+		d.websiteCopyLink = formData.get('websiteCopyLink') || form.querySelector('[name="websiteCopyLink"]')?.value || d.websiteCopyLink || '';
+		
+		const inspirationWebsitesInputs = form.querySelectorAll('[name="inspirationWebsites"]');
+		if (inspirationWebsitesInputs.length > 0) {
+			d.inspirationWebsites = Array.from(inspirationWebsitesInputs).map(input => input.value.trim()).filter(url => url);
+		} else if (formData.getAll('inspirationWebsites').length > 0) {
+			d.inspirationWebsites = formData.getAll('inspirationWebsites').filter(url => url && url.trim());
+		}
+		
+		d.pinterestMoodboardUrl = formData.get('pinterestMoodboardUrl') || form.querySelector('[name="pinterestMoodboardUrl"]')?.value || d.pinterestMoodboardUrl || '';
+		
+		// Step 6: Website Structure
+		const neededPagesCheckboxes = form.querySelectorAll('[name="neededPages"]:checked');
+		if (neededPagesCheckboxes.length > 0) {
+			d.neededPages = Array.from(neededPagesCheckboxes).map(cb => cb.value);
+		} else if (formData.getAll('neededPages').length > 0) {
+			d.neededPages = formData.getAll('neededPages');
+		}
+		
+		const hasSitemapRadio = form.querySelector('[name="hasSitemap"]:checked');
+		if (hasSitemapRadio) {
+			d.hasSitemap = hasSitemapRadio.value === 'true';
+		}
+		
+		d.sitemapUrl = formData.get('sitemapUrl') || form.querySelector('[name="sitemapUrl"]')?.value || d.sitemapUrl || '';
+		d.blogCategories = formData.get('blogCategories') || form.querySelector('[name="blogCategories"]')?.value || d.blogCategories || '';
+		
+		const needsMultiLanguageRadio = form.querySelector('[name="needsMultiLanguage"]:checked');
+		if (needsMultiLanguageRadio) {
+			d.needsMultiLanguage = needsMultiLanguageRadio.value === 'true';
+		}
+		
+		d.propertyCategories = formData.get('propertyCategories') || form.querySelector('[name="propertyCategories"]')?.value || d.propertyCategories || '';
+		d.otherPages = formData.get('otherPages') || form.querySelector('[name="otherPages"]')?.value || d.otherPages || '';
+		
+		// Step 7: Final Details
+		const preferredLanguagesCheckboxes = form.querySelectorAll('[name="preferredLanguages"]:checked');
+		if (preferredLanguagesCheckboxes.length > 0) {
+			d.preferredLanguages = Array.from(preferredLanguagesCheckboxes).map(cb => cb.value);
+		} else if (formData.getAll('preferredLanguages').length > 0) {
+			d.preferredLanguages = formData.getAll('preferredLanguages');
+		}
+		
+		d.additionalNotes = formData.get('additionalNotes') || form.querySelector('[name="additionalNotes"]')?.value || d.additionalNotes || '';
+		
+		console.log('Saved ALL step data:', {
+			fullName: d.fullName,
+			email: d.email,
+			companyName: d.companyName,
+			websiteType: d.websiteType,
+			businessDescription: d.businessDescription,
+			mainGoals: d.mainGoals,
+			expectedBudget: d.expectedBudget,
+			styleWords: d.styleWords
+		});
+	}
+	
+	async function submitPublicForm(state, existingProject) {
+		const submitBtn = document.getElementById('submitBtn');
+		try {
+			if (submitBtn) {
+				submitBtn.disabled = true;
+				submitBtn.textContent = 'Submitting...';
+			}
+			
+			// Save current step data one last time - ensure form exists
+			console.log('About to save step data before submission');
+			savePublicStepData(state);
+			
+			// Wait a tiny bit to ensure DOM is ready
+			await new Promise(resolve => setTimeout(resolve, 100));
+			
+			// Save again after brief delay to catch any async updates
+			savePublicStepData(state);
+			
+			// IMPORTANT: Read ALL form data directly from the DOM, not just from state
+			// This ensures we get the actual current values from all form inputs
+			const form = document.getElementById('publicOnboardingForm');
+			if (form) {
+				const formData = new FormData(form);
+				const d = state.data;
+				
+				// Override state.data with actual form values
+				d.fullName = formData.get('fullName') || form.querySelector('[name="fullName"]')?.value || d.fullName || '';
+				d.email = formData.get('email') || form.querySelector('[name="email"]')?.value || d.email || '';
+				d.companyName = formData.get('companyName') || form.querySelector('[name="companyName"]')?.value || d.companyName || '';
+				d.role = formData.get('role') || form.querySelector('[name="role"]')?.value || d.role || '';
+				d.currentWebsiteUrl = formData.get('currentWebsiteUrl') || form.querySelector('[name="currentWebsiteUrl"]')?.value || d.currentWebsiteUrl || '';
+				d.websiteType = formData.get('websiteType') || form.querySelector('[name="websiteType"]')?.value || d.websiteType || '';
+				
+				console.log('Form values read directly:', {
+					fullName: d.fullName,
+					email: d.email,
+					companyName: d.companyName,
+					websiteType: d.websiteType
+				});
+			}
+			
+			const d = state.data;
+			
+			console.log('Submitting form with data:', d);
+			console.log('Sample values:', {
+				fullName: d.fullName,
+				email: d.email,
+				companyName: d.companyName,
+				websiteType: d.websiteType,
+				role: d.role
+			});
+			
+			// Prepare onboarding data (all fields)
+			// Ensure company_name is properly set - prioritize companyName, fallback to fullName
+			const companyName = (d.companyName && d.companyName.trim()) || (d.fullName && d.fullName.trim()) || null;
+			const websiteType = (d.websiteType && d.websiteType.trim()) || null;
+			
+			const onboardingData = {
+				full_name: d.fullName || null,
+				contact_email: d.email || null,
+				company_name: companyName,
+				role: d.role || null,
+				current_website_url: d.currentWebsiteUrl || null,
+				services_interested: Array.isArray(d.servicesInterested) ? d.servicesInterested : [],
+				website_type: websiteType,
+				needs_branding: Boolean(d.needsBranding),
+				needs_migration: Boolean(d.needsMigration),
+				migration_from_platform: d.migrationFromPlatform || null,
+				other_services: d.otherServices || null,
+				business_description: d.businessDescription || null,
+				main_goals: d.mainGoals || null,
+				what_makes_stand_out: d.whatMakesStandOut || null,
+				target_customer: d.targetCustomer || null,
+				expected_budget: d.expectedBudget || null,
+				needs_help_with: Array.isArray(d.needsHelpWith) ? d.needsHelpWith : [],
+				ideal_launch_date: d.idealLaunchDate || null,
+				preferred_communication: d.preferredCommunication || null,
+				style_words: d.styleWords || null,
+				has_brand_assets: d.hasBrandAssets || null,
+				brand_assets_link: d.brandAssetsLink || null,
+				has_website_copy: d.hasWebsiteCopy || null,
+				website_copy_link: d.websiteCopyLink || null,
+				inspiration_websites: Array.isArray(d.inspirationWebsites) ? d.inspirationWebsites.filter(url => url && url.trim()) : [],
+				pinterest_moodboard_url: d.pinterestMoodboardUrl || null,
+				needed_pages: Array.isArray(d.neededPages) ? d.neededPages : [],
+				has_sitemap: Boolean(d.hasSitemap),
+				sitemap_url: d.sitemapUrl || null,
+				blog_categories: d.blogCategories || null,
+				needs_multi_language: Boolean(d.needsMultiLanguage),
+				property_categories: d.propertyCategories || null,
+				other_pages: d.otherPages || null,
+				preferred_languages: Array.isArray(d.preferredLanguages) ? d.preferredLanguages : [],
+				additional_notes: d.additionalNotes || null
+			};
+			
+			console.log('Processed onboarding data:', onboardingData);
+			
+			let project;
+			let token;
+			
+			if (existingProject) {
+				// Update existing project's onboarding data
+				console.log('Updating existing project:', existingProject.id);
+				await saveClientOnboarding(existingProject.id, onboardingData);
+				project = existingProject;
+				token = existingProject.onboardingToken;
+			} else {
+				// Create new project from onboarding
+				console.log('Creating new project from onboarding');
+				const result = await createProjectFromOnboarding(onboardingData);
+				project = result.project;
+				token = result.token;
+				console.log('Project created:', project.id, 'Token:', token);
+			}
+			
+			console.log('Submission successful, redirecting...');
+			console.log('Project ID:', project.id, 'Token:', token);
+			console.log('Project company name:', project.companyName);
+			console.log('Project data:', project);
+			
+			// Refresh project dropdown if user is logged in (for admin to see new project)
+			try {
+				const { data: { user } } = await supabase.auth.getUser();
+				if (user) {
+					console.log('User is logged in, refreshing project dropdown');
+					// Force a full refresh of projects
+					await renderProjectOptions();
+					console.log('Project dropdown refreshed');
+				}
+			} catch (err) {
+				console.log('Not logged in or error refreshing projects:', err);
+			}
+			
+			// Redirect to success page
+			const newHash = `#/fitcheck?token=${encodeURIComponent(token)}&submitted=true`;
+			console.log('Setting hash to:', newHash);
+			
+			// Set hash and immediately render the thank you page
+			window.location.hash = newHash;
+			
+			// Wait a moment for hash to update, then render
+			setTimeout(async () => {
+				console.log('Rendering thank you page after redirect');
+				await renderPublicOnboarding(null);
+			}, 150);
+			
+		} catch (error) {
+			console.error('Error submitting public form:', error);
+			console.error('Error details:', {
+				message: error.message,
+				stack: error.stack,
+				error: error
+			});
+			
+			alert(`Failed to submit form: ${error.message}\n\nCheck the browser console for more details.`);
+			
+			if (submitBtn) {
+				submitBtn.disabled = false;
+				submitBtn.textContent = 'Submit FitCheck';
+			}
+		}
+	}
+}
+
+// Public routes (don't require authentication)
+const publicRoutes = ["/fitcheck"];
 
 // Routing
 const routes = {
 	"/overview": renderOverview,
+	"/details": renderDetails,
 	"/financials": renderFinancials,
 	"/estimate": renderEstimate,
 	"/timeline": renderTimeline,
@@ -2388,13 +5100,18 @@ const routes = {
 	"/assets": renderAssets,
 	"/tasks": renderTasks,
 	"/onboarding": renderOnboarding,
-	"/settings": renderSettings
+	"/settings": renderSettings,
+	"/fitcheck": renderPublicOnboarding
 };
 
 function getRoute() {
 	const hash = location.hash || "#/overview";
-	const path = hash.replace(/^#/, "");
+	const path = hash.replace(/^#/, "").split("?")[0]; // Remove query params for routing
 	return routes[path] ? path : "/overview";
+}
+
+function isPublicRoute(path) {
+	return publicRoutes.includes(path) || path.startsWith("/fitcheck");
 }
 
 // Financials page - Budget, payments, expenses, time tracking
@@ -2647,6 +5364,19 @@ function setupFinancialsListeners(project) {
 
 async function render() {
 	setActiveNav();
+	const path = getRoute();
+	
+	// Check if this is a public route (doesn't require project)
+	if (isPublicRoute(path)) {
+		const renderer = routes[path];
+		if (renderer) {
+			// Public routes don't need a project
+			await renderer(null);
+		}
+		return;
+	}
+	
+	// Regular routes require a project
 	const current = await getCurrentProject();
 	if (!current) {
 		appRoot.innerHTML = `
@@ -2663,7 +5393,6 @@ async function render() {
 		return;
 	}
 
-	const path = getRoute();
 	const renderer = routes[path];
 	if (renderer) {
 		renderer(current);
@@ -4174,7 +6903,12 @@ function updateNavigation(role) {
 	navLinks.forEach(link => {
 		const linkRole = link.getAttribute('data-role');
 		if (linkRole === 'admin') {
-			link.style.display = isAdmin ? 'inline-block' : 'none';
+			// Force override inline styles for admin links
+			if (isAdmin) {
+				link.style.display = 'inline-block';
+			} else {
+				link.style.display = 'none';
+			}
 		} else if (linkRole === 'both') {
 			link.style.display = 'inline-block';
 		}
@@ -4273,6 +7007,14 @@ async function init() {
 			btn?.addEventListener("click", () => openAuthModal(false));
 		}
 	});
+	
+	// Check if current route is public
+	const currentPath = getRoute();
+	if (isPublicRoute(currentPath)) {
+		// Public routes don't require authentication
+		await render();
+		return;
+	}
 	
 	// Only load projects if user is logged in
 	if (user) {
